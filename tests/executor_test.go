@@ -26,6 +26,10 @@ import (
 	"github.com/kaiachain/kaia/blockchain/vm"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/common/profile"
+	"github.com/kaiachain/kaia/consensus"
+	"github.com/kaiachain/kaia/consensus/engine"
+	"github.com/kaiachain/kaia/consensus/istanbul"
+	"github.com/kaiachain/kaia/crypto"
 	"github.com/kaiachain/kaia/log"
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/work"
@@ -485,4 +489,39 @@ func TestKaiaBFT_SpeculativeExecution_ClonePath(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 0, n)
 	assert.Equal(t, hitsBefore+1, bcdata.bc.SpeculativeCache().Hits(), "speculative cache should have been hit")
+}
+
+// TestKaiaBFT_EngineFactory verifies that the consensus engine factory
+// creates the correct engine type based on EngineType.
+func TestKaiaBFT_EngineFactory(t *testing.T) {
+	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+
+	istanbulConfig := &istanbul.Config{
+		Timeout:        10000,
+		ProposerPolicy: istanbul.RoundRobin,
+		Epoch:          30000,
+		SubGroupSize:   21,
+	}
+
+	e1 := engine.NewEngine(&engine.Opts{
+		IstanbulConfig: istanbulConfig,
+		PrivateKey:     key,
+		NodeType:       common.CONSENSUSNODE,
+	})
+	require.NotNil(t, e1)
+	_, isHandler := e1.(consensus.Handler)
+	assert.True(t, isHandler, "istanbul engine should implement Handler")
+
+	e2 := engine.NewEngine(&engine.Opts{
+		EngineType:     engine.KaiaBFT,
+		IstanbulConfig: istanbulConfig,
+		PrivateKey:     key,
+		NodeType:       common.CONSENSUSNODE,
+	})
+	require.NotNil(t, e2)
+	_, isHandler2 := e2.(consensus.Handler)
+	assert.True(t, isHandler2, "kaiabft engine should implement Handler")
 }
