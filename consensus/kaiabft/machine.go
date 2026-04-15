@@ -107,6 +107,8 @@ type machine struct {
 
 	// Consensus timing
 	consensusTimestamp time.Time
+
+	metrics *bft.CoreMetrics
 }
 
 func newMachine(b *backend) *machine {
@@ -114,6 +116,7 @@ func newMachine(b *backend) *machine {
 		b:               b,
 		backlogs:        make(map[common.Address]*prque.Prque),
 		roundChangeSets: make(map[uint64]*messageSet),
+		metrics:         bft.NewCoreMetrics("consensus/istanbul/core"),
 	}
 }
 
@@ -527,6 +530,12 @@ func (m *machine) startNewRound(round *big.Int) {
 	if m.sequence == nil {
 		logger.Debug("Starting initial round")
 	} else if lastProposal.Number().Cmp(m.sequence) >= 0 {
+		diff := new(big.Int).Sub(lastProposal.Number(), m.sequence)
+		m.metrics.Sequence.Mark(new(big.Int).Add(diff, common.Big1).Int64())
+		if !m.consensusTimestamp.IsZero() {
+			m.metrics.ConsensusTime.Update(int64(time.Since(m.consensusTimestamp)))
+			m.consensusTimestamp = time.Time{}
+		}
 		logger.Debug("Chain advanced past our sequence, starting new sequence",
 			"lastBlock", lastProposal.Number().Uint64(), "currentSeq", m.sequence)
 	} else if lastProposal.Number().Cmp(big.NewInt(m.sequence.Int64()-1)) == 0 {
@@ -573,6 +582,22 @@ func (m *machine) startNewRound(round *big.Int) {
 	m.requiredMessageCount = required
 	m.f = fNum
 
+	if !roundChange {
+		councilSize := int64(qualified.Len())
+		cs := int64(committeeSize)
+		if cs > councilSize {
+			cs = councilSize
+		}
+		m.metrics.CouncilSize.Update(councilSize)
+		m.metrics.CommitteeSize.Update(cs)
+	}
+	m.metrics.CurrentRound.Update(m.round.Int64())
+	if m.isHashLocked() {
+		m.metrics.HashLock.Update(1)
+	} else {
+		m.metrics.HashLock.Update(0)
+	}
+
 	if roundChange && m.isHashLocked() {
 		// Keep the locked preprepare and proposal.
 	} else if !roundChange {
@@ -602,7 +627,6 @@ func (m *machine) startNewRound(round *big.Int) {
 
 	if !roundChange {
 		m.b.eventMux.Post(newSequenceEvent{})
-		m.consensusTimestamp = time.Time{}
 	}
 
 	m.newRoundChangeTimer()
@@ -617,6 +641,10 @@ func (m *machine) startNewRound(round *big.Int) {
 func (m *machine) catchUpRound(view *bft.View) {
 	oldRound := new(big.Int).Set(m.round)
 	oldSeq := new(big.Int).Set(m.sequence)
+
+	if diff := new(big.Int).Sub(view.Round, m.round); diff.Sign() > 0 {
+		m.metrics.Round.Mark(diff.Int64())
+	}
 
 	m.waitingForRoundChange = true
 	// Preserve lock state through round catch-up.
@@ -639,6 +667,13 @@ func (m *machine) catchUpRound(view *bft.View) {
 	m.pendingRequest = oldPendingReq
 	m.clearRoundChangeSets(view.Round)
 	m.newRoundChangeTimer()
+
+	m.metrics.CurrentRound.Update(m.round.Int64())
+	if m.isHashLocked() {
+		m.metrics.HashLock.Update(1)
+	} else {
+		m.metrics.HashLock.Update(0)
+	}
 
 	newProposer, err := m.b.valsetModule.GetProposer(view.Sequence.Uint64(), view.Round.Uint64())
 	if err != nil {
