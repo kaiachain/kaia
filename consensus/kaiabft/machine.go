@@ -795,12 +795,12 @@ func (m *machine) startNewRound(round *big.Int) {
 			// This node has no block to propose. Ask the worker for one.
 			logger.Info("Requesting a block for the round-change proposer",
 				"seq", newView.Sequence, "round", newView.Round)
-			m.b.eventMux.Post(newSequenceEvent{})
+			m.b.eventMux.Post(consensus.NewSequenceEvent{IsProposer: true})
 		}
 	}
 
 	if !roundChange {
-		m.b.eventMux.Post(newSequenceEvent{})
+		m.b.eventMux.Post(consensus.NewSequenceEvent{IsProposer: m.isProposer()})
 	}
 
 	m.newRoundChangeTimer()
