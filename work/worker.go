@@ -60,6 +60,9 @@ const (
 	chainSideChanSize = 10
 	// maxResendSize is the size of resending transactions to peer in order to prevent the txs from missing.
 	maxResendTxSize = 1000
+	// maxPoolResetWait bounds how long commitNewWork waits for the txpool to
+	// reset to the parent block before snapshotting pending transactions.
+	maxPoolResetWait = 100 * time.Millisecond
 )
 
 var (
@@ -396,6 +399,21 @@ func (self *worker) waitForIdealBlockTime(parent *types.Block) bool {
 	return true
 }
 
+// waitPoolReset blocks until the txpool has reset to the parent block, so the
+// pending snapshot excludes its mined txs. Normally immediate (the pool resets
+// on ChainPreCommitEvent during the block write); bounded to never stall mining.
+func (self *worker) waitPoolReset(parent *types.Block) {
+	start := time.Now()
+	for self.backend.TxPool().CurrentBlockNumber() < parent.NumberU64() {
+		if time.Since(start) > maxPoolResetWait {
+			logger.Warn("TxPool reset wait timed out, pending snapshot may be stale",
+				"parent", parent.NumberU64(), "poolHead", self.backend.TxPool().CurrentBlockNumber())
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (self *worker) commitNewWork() {
 	self.mu.Lock()
 	defer self.mu.Unlock()
@@ -426,6 +444,8 @@ func (self *worker) commitNewWork() {
 		return
 	}
 	tstart := time.Now()
+
+	self.waitPoolReset(parent)
 
 	var pending map[common.Address]types.Transactions
 	var err error
