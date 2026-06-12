@@ -754,6 +754,13 @@ func (b *backend) startSpeculativeExecution(proposal bft.Proposal) {
 		return
 	}
 
+	blockHash := block.Hash()
+	// Re-entry for the same proposal (e.g. future-block retry) keeps the
+	// in-flight or completed execution instead of restarting it.
+	if b.specCache.HasUsable(blockHash) {
+		return
+	}
+
 	b.specMu.Lock()
 	if b.specCancel != nil {
 		b.specCancel()
@@ -762,13 +769,9 @@ func (b *backend) startSpeculativeExecution(proposal bft.Proposal) {
 	b.specCancel = cancel
 	b.specMu.Unlock()
 
-	blockHash := block.Hash()
 	entry := b.specCache.Reserve(blockHash)
 
-	// Adopt pool-known senders; kick async ecrecover for the rest.
 	signer := types.MakeSigner(b.chain.Config(), block.Number())
-	blockchain.WarmSenders(signer, block, b.chain.TxLookup())
-
 	executor := b.executor.Clone()
 
 	parentHeader := b.chain.GetHeader(block.ParentHash(), block.NumberU64()-1)
@@ -777,6 +780,10 @@ func (b *backend) startSpeculativeExecution(proposal bft.Proposal) {
 		cancel()
 		return
 	}
+
+	// Adopt pool-known senders; kick async ecrecover for the rest. Runs
+	// synchronously so execution and prefetch always see warmed senders.
+	blockchain.WarmSenders(signer, block, b.chain.TxLookup())
 
 	// Warm trie-node cache for spec-exec; ctx ties prefetch to this round.
 	b.specWg.Add(1)
