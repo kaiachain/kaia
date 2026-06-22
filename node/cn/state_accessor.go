@@ -169,7 +169,7 @@ func (cn *CN) stateAtBlock(ctx context.Context, block *types.Block, reexec uint6
 		if current = cn.blockchain.GetBlockByNumber(next); current == nil {
 			return nil, nil, fmt.Errorf("block #%d not found", next)
 		}
-		_, _, _, _, _, err := cn.blockchain.Processor().Process(current, statedb, vm.Config{})
+		_, _, _, _, _, err := cn.blockchain.Processor().Process(context.Background(), current, statedb, vm.Config{})
 		if err != nil {
 			return nil, nil, fmt.Errorf("processing block %d failed: %v", current.NumberU64(), err)
 		}
