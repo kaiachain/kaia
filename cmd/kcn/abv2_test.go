@@ -27,7 +27,6 @@ import (
 
 	"github.com/kaiachain/kaia/api"
 	"github.com/kaiachain/kaia/blockchain/types"
-	"github.com/kaiachain/kaia/client"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/common/hexutil"
 	"github.com/kaiachain/kaia/crypto"
@@ -246,59 +245,21 @@ func (n *fakeNode) GetTransactionByHash(hash common.Hash) map[string]interface{}
 	return nil
 }
 
-func TestCheckEndpoint(t *testing.T) {
-	from := common.HexToAddress("0x1111111111111111111111111111111111111111")
-	cases := []struct {
-		name  string
-		node  fakeNode
-		noNet bool
-		want  []string // substrings of the refusal; none for no refusal
-	}{
-		{name: "connected, nothing pending", node: fakeNode{peers: 3, latest: 5, pending: 5}},
-		{name: "no peers", node: fakeNode{peers: 0, latest: 5, pending: 5}, want: []string{"has no peers"}},
-		{name: "no peers, net API not served", node: fakeNode{peers: 0, latest: 5, pending: 5}, noNet: true},
-		{name: "pending transaction", node: fakeNode{peers: 3, latest: 5, pending: 7}, want: []string{"already has 2 pending transaction(s)"}},
-		{name: "no peers and pending transaction", node: fakeNode{peers: 0, latest: 5, pending: 6}, want: []string{"has no peers", "already has 1 pending transaction(s)"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			server := rpc.NewServer()
-			defer server.Stop()
-			require.NoError(t, server.RegisterName("kaia", &tc.node))
-			if !tc.noNet {
-				require.NoError(t, server.RegisterName("net", &tc.node))
-			}
-			ec := client.NewClient(rpc.DialInProc(server))
-			defer ec.Close()
-
-			latest, pending, refusal, err := abv2CheckEndpoint(ec, "node.ipc", from)
-			require.NoError(t, err)
-			assert.Equal(t, tc.node.latest, latest)
-			assert.Equal(t, tc.node.pending, pending)
-			if len(tc.want) == 0 {
-				assert.Empty(t, refusal)
-			}
-			for _, want := range tc.want {
-				assert.Contains(t, refusal, want)
-			}
-		})
-	}
-}
-
 // The endpoint checks as a valops command applies them: what is sent, with which nonce,
 // and what a receipt timeout reports.
 func TestValopsEndpointChecks(t *testing.T) {
 	cases := []struct {
-		name      string
-		node      fakeNode
-		force     bool
-		want      string // substring of the error
-		wantNonce []uint64
+		name            string
+		node            fakeNode
+		noNet           bool
+		wantPeerWarning bool
+		want            string // substring of the error
+		wantNonce       []uint64
 	}{
-		{name: "no peers", node: fakeNode{peers: 0, latest: 5, pending: 5}, want: "has no peers"},
-		{name: "no peers, forced", node: fakeNode{peers: 0, latest: 5, pending: 5, lookup: "pool"}, force: true, want: "still pending", wantNonce: []uint64{5}},
-		{name: "pending transaction", node: fakeNode{peers: 3, latest: 5, pending: 6}, want: "already has 1 pending transaction(s)"},
-		{name: "pending transaction, forced", node: fakeNode{peers: 3, latest: 5, pending: 6, lookup: "pool"}, force: true, want: "behind 1 earlier transaction(s)", wantNonce: []uint64{6}},
+		{name: "no peers", node: fakeNode{peers: 0, latest: 5, pending: 5, lookup: "pool"}, wantPeerWarning: true, want: "still pending", wantNonce: []uint64{5}},
+		{name: "net API unavailable", node: fakeNode{latest: 5, pending: 5, lookup: "pool"}, noNet: true, want: "still pending", wantNonce: []uint64{5}},
+		{name: "pending transactions", node: fakeNode{peers: 3, latest: 5, pending: 7}, want: "already has 2 pending transaction(s)"},
+		{name: "no peers and pending transaction", node: fakeNode{peers: 0, latest: 5, pending: 6}, wantPeerWarning: true, want: "already has 1 pending transaction(s)"},
 		// Another run sent a transaction after the check: the nonce the check saw is kept.
 		{name: "nonce is pinned", node: fakeNode{peers: 3, latest: 5, pending: 5, bumpPending: true, lookup: "block"}, want: "included in a block", wantNonce: []uint64{5}},
 		{name: "outcome unknown", node: fakeNode{peers: 3, latest: 5, pending: 5}, want: "outcome is unknown", wantNonce: []uint64{5}},
@@ -308,17 +269,18 @@ func TestValopsEndpointChecks(t *testing.T) {
 			server := rpc.NewServer()
 			defer server.Stop()
 			require.NoError(t, server.RegisterName("kaia", &tc.node))
-			require.NoError(t, server.RegisterName("net", &tc.node))
+			if !tc.noNet {
+				require.NoError(t, server.RegisterName("net", &tc.node))
+			}
 			httpServer := httptest.NewServer(server)
 			defer httpServer.Close()
 
 			key := "0x" + strings.Repeat("11", 32)
 			args := []string{"kcn", "valops", "pause", "--private-key", key, "--endpoint", httpServer.URL, "--timeout", "10ms"}
-			if tc.force {
-				args = append(args, "--force")
-			}
 			app := &cli.App{Name: "kcn", Commands: []*cli.Command{ValOpsCommand}}
-			err := app.Run(args)
+			var err error
+			output := captureStdout(t, func() { err = app.Run(args) })
+			assert.Equal(t, tc.wantPeerWarning, strings.Contains(output, "WARNING: the node at "+httpServer.URL+" has no peers"))
 
 			assert.ErrorContains(t, err, tc.want)
 			var nonces []uint64
