@@ -318,6 +318,44 @@ func TestTraceBlockByNumberRangeCancelledMidway(t *testing.T) {
 	}
 }
 
+// TestTraceBlockByNumberRangeCancelledWhileWaitingForSlot checks that range
+// tracing returns once the request is cancelled, even while its workers are
+// queued for a structured trace slot.
+func TestTraceBlockByNumberRangeCancelledWhileWaitingForSlot(t *testing.T) {
+	accounts := newAccounts(2)
+	genesis := &blockchain.Genesis{Alloc: blockchain.GenesisAlloc{
+		accounts[0].addr: {Balance: big.NewInt(params.KAIA)},
+	}}
+	signer := types.LatestSignerForChainID(params.TestChainConfig.ChainID)
+	api := NewUnsafeAPI(newTestBackend(t, 4, genesis, func(i int, b *blockchain.BlockGen) {
+		tx, _ := types.SignTx(types.NewTransaction(uint64(i), accounts[1].addr, big.NewInt(1), params.TxGas, big.NewInt(0), nil), signer, accounts[0].key)
+		b.AddTx(tx)
+	}))
+
+	// Hold every structured trace slot for the whole test.
+	slots := structTraceSlots
+	defer func() { structTraceSlots = slots }()
+	structTraceSlots = make(chan struct{}, maxConcurrentStructTraces)
+	for range maxConcurrentStructTraces {
+		structTraceSlots <- struct{}{}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	done := make(chan error, 1)
+	go func() {
+		_, err := api.TraceBlockByNumberRange(ctx, 1, 4, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Len(t, structTraceSlots, maxConcurrentStructTraces)
+	case <-time.After(5 * time.Second):
+		t.Fatal("range tracing did not return after the request was cancelled")
+	}
+}
+
 // TestTraceBlockByNumberRangeCancelledKeepsTxTimeout checks that a transaction
 // being traced when the request is cancelled still stops at its trace timeout.
 func TestTraceBlockByNumberRangeCancelledKeepsTxTimeout(t *testing.T) {

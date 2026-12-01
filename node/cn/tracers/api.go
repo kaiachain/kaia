@@ -451,10 +451,15 @@ func (api *CommonAPI) traceChain(ctx context.Context, start, end *types.Block, c
 
 					txCtx := blockchain.NewEVMTxContext(msg, task.block.Header(), api.backend.ChainConfig())
 
-					res, err := api.traceTx(localctx, msg, blockCtx, txCtx, task.statedb, config)
+					// Stop waiting for a trace slot once the request is done, but let a
+					// started transaction run to its own trace timeout.
+					res, err := api.traceTxWithWaitCtx(ctx, localctx, msg, blockCtx, txCtx, task.statedb, config)
 					if err != nil {
 						task.results[i] = &txTraceResult{TxHash: tx.Hash(), Error: err.Error()}
-						logger.Warn("Tracing failed", "hash", tx.Hash(), "block", task.block.NumberU64(), "err", err)
+						// A trace cut short because tracing stopped is not a failure.
+						if !stopped() {
+							logger.Warn("Tracing failed", "hash", tx.Hash(), "block", task.block.NumberU64(), "err", err)
+						}
 						break
 					}
 					task.statedb.Finalise(true, true)
@@ -538,9 +543,12 @@ func (api *CommonAPI) traceChain(ctx context.Context, start, end *types.Block, c
 				s1, s2, s3 := statedb.Database().TrieDB().Size()
 				preferDisk = s1+s2+s3 > defaultTracechainMemLimit
 			}
-			_, _, _, statedb, release, err = api.backend.StateAtTransaction(localctx, next, 0, reexec, statedb, false, preferDisk)
+			_, _, _, statedb, release, err = api.backend.StateAtTransaction(ctx, next, 0, reexec, statedb, false, preferDisk)
 			if err != nil {
-				failed = err
+				// A state regeneration cut short because tracing stopped is an abort.
+				if !stopped() {
+					failed = err
+				}
 				break
 			}
 
@@ -1028,6 +1036,13 @@ func (api *CommonAPI) TraceCall(ctx context.Context, args kaiaapi.CallArgs, bloc
 // executes the given message in the provided environment. The return value will
 // be tracer dependent.
 func (api *CommonAPI) traceTx(ctx context.Context, message blockchain.Message, blockCtx vm.BlockContext, txCtx vm.TxContext, statedb *state.StateDB, config *TraceConfig, syntheticBalance ...traceSyntheticBalance) (interface{}, error) {
+	return api.traceTxWithWaitCtx(ctx, ctx, message, blockCtx, txCtx, statedb, config, syntheticBalance...)
+}
+
+// traceTxWithWaitCtx is traceTx, except that waiting for a structured trace slot
+// is bounded by waitCtx instead of ctx. Once started, tracing is bounded by ctx
+// and the trace timeout.
+func (api *CommonAPI) traceTxWithWaitCtx(waitCtx, ctx context.Context, message blockchain.Message, blockCtx vm.BlockContext, txCtx vm.TxContext, statedb *state.StateDB, config *TraceConfig, syntheticBalance ...traceSyntheticBalance) (interface{}, error) {
 	// Assemble the structured logger or the JavaScript tracer
 	var (
 		tracer   vm.Tracer
@@ -1088,7 +1103,7 @@ func (api *CommonAPI) traceTx(ctx context.Context, message blockchain.Message, b
 		if timeoutErr != nil {
 			return nil, timeoutErr
 		}
-		if err := acquireStructTraceSlot(ctx); err != nil {
+		if err := acquireStructTraceSlot(waitCtx); err != nil {
 			return nil, fmt.Errorf("tracing aborted: %w", err)
 		}
 		defer releaseStructTraceSlot()
