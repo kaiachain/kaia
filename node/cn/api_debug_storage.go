@@ -101,7 +101,7 @@ func (api *DebugStorageCNAPI) StorageRangeAt(ctx context.Context, blockHash comm
 	if block == nil {
 		return StorageRangeResult{}, fmt.Errorf("block %#x not found", blockHash)
 	}
-	_, _, _, statedb, release, err := api.cn.stateAtTransaction(block, txIndex, 0, nil, true, false)
+	_, _, _, statedb, release, err := api.cn.stateAtTransaction(ctx, block, txIndex, 0, nil, true, false)
 	if err != nil {
 		return StorageRangeResult{}, err
 	}
