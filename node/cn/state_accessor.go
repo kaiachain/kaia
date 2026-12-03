@@ -21,6 +21,7 @@
 package cn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -49,6 +50,7 @@ var noopReleaser = tracers.StateReleaseFunc(func() {})
 // Its purpose is to prevent resource leaking. Though it can be noop in some cases.
 //
 // Parameters:
+//   - ctx:        Regeneration stops before the next block once ctx is done.
 //   - block:      The block for which we want the state(state = block.Root)
 //   - reexec:     The maximum number of blocks to reprocess trying to obtain the desired state
 //   - base:       If the caller is tracing multiple blocks, the caller can provide the parent
@@ -59,7 +61,7 @@ var noopReleaser = tracers.StateReleaseFunc(func() {})
 //   - preferDisk: this arg can be used by the caller to signal that even though the 'base' is
 //     provided, it would be preferable to start from a fresh state, if we have it
 //     on disk.
-func (cn *CN) stateAtBlock(block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (statedb *state.StateDB, release tracers.StateReleaseFunc, err error) {
+func (cn *CN) stateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (statedb *state.StateDB, release tracers.StateReleaseFunc, err error) {
 	var (
 		current  *types.Block
 		database state.Database
@@ -148,6 +150,9 @@ func (cn *CN) stateAtBlock(block *types.Block, reexec uint64, base *state.StateD
 	defer cn.stakingModule.FreePreloadRef(preloadRef)
 
 	for current.NumberU64() < origin {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		// Print progress logs if long enough time elapsed
 		if report && time.Since(logged) > 8*time.Second {
 			logger.Info("Regenerating historical state", "block", current.NumberU64()+1, "target", origin, "remaining", origin-current.NumberU64()-1, "elapsed", time.Since(start))
@@ -200,7 +205,7 @@ func (cn *CN) stateAtBlock(block *types.Block, reexec uint64, base *state.StateD
 }
 
 // stateAtTransaction returns the execution environment of a certain transaction.
-func (cn *CN) stateAtTransaction(block *types.Block, txIndex int, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (blockchain.Message, vm.BlockContext, vm.TxContext, *state.StateDB, tracers.StateReleaseFunc, error) {
+func (cn *CN) stateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (blockchain.Message, vm.BlockContext, vm.TxContext, *state.StateDB, tracers.StateReleaseFunc, error) {
 	// Short circuit if it's genesis block.
 	if block.NumberU64() == 0 {
 		return nil, vm.BlockContext{}, vm.TxContext{}, nil, nil, errors.New("no transaction in genesis")
@@ -212,17 +217,24 @@ func (cn *CN) stateAtTransaction(block *types.Block, txIndex int, reexec uint64,
 	}
 	// Lookup the statedb of parent block from the live database,
 	// otherwise regenerate it on the flight.
-	statedb, release, err := cn.stateAtBlock(parent, reexec, base, readOnly, preferDisk)
+	statedb, release, err := cn.stateAtBlock(ctx, parent, reexec, base, readOnly, preferDisk)
 	if err != nil {
 		return nil, vm.BlockContext{}, vm.TxContext{}, nil, nil, err
 	}
+	// Release the parent state unless it is handed to the caller, which releases it.
+	handedOver := false
+	defer func() {
+		if !handedOver && release != nil {
+			release()
+		}
+	}()
 	// If prague hardfork, insert parent block hash in the state as per EIP-2935.
 	if err := cn.blockchain.Processor().InitializeState(block.Header(), statedb); err != nil {
-		release()
 		return nil, vm.BlockContext{}, vm.TxContext{}, nil, nil, err
 	}
 
 	if txIndex == 0 && len(block.Transactions()) == 0 {
+		handedOver = true
 		return nil, vm.BlockContext{}, vm.TxContext{}, statedb, release, nil
 	}
 	// Recompute transactions up to the target index.
@@ -238,6 +250,7 @@ func (cn *CN) stateAtTransaction(block *types.Block, txIndex int, reexec uint64,
 		txContext := blockchain.NewEVMTxContext(msg, block.Header(), cn.chainConfig)
 		blockContext := blockchain.NewEVMBlockContext(block.Header(), cn.blockchain, nil)
 		if idx == txIndex {
+			handedOver = true
 			return msg, blockContext, txContext, statedb, release, nil
 		}
 		// Not yet the searched for transaction, execute on top of the current state
