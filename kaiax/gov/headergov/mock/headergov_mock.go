@@ -197,3 +197,17 @@ func (mr *MockHeaderGovModuleMockRecorder) VerifyHeader(arg0, arg1 interface{}) 
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VerifyHeader", reflect.TypeOf((*MockHeaderGovModule)(nil).VerifyHeader), arg0, arg1)
 }
+
+// VerifyProposalHeader mocks base method.
+func (m *MockHeaderGovModule) VerifyProposalHeader(arg0, arg1 *types.Header) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "VerifyProposalHeader", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// VerifyProposalHeader indicates an expected call of VerifyProposalHeader.
+func (mr *MockHeaderGovModuleMockRecorder) VerifyProposalHeader(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VerifyProposalHeader", reflect.TypeOf((*MockHeaderGovModule)(nil).VerifyProposalHeader), arg0, arg1)
+}

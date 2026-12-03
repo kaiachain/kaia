@@ -9,6 +9,7 @@ type GovModule interface {
 	kaiax.BaseModule
 	kaiax.JsonRpcModule
 	kaiax.HeaderModule
+	kaiax.ProposalHeaderModule
 	kaiax.ExecutionModule
 	kaiax.RewindableModule
 

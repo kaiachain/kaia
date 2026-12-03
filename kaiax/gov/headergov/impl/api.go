@@ -72,7 +72,7 @@ func (api *headerGovAPI) Vote(name string, value any) (string, error) {
 		return "", ErrDeprecatedVote
 	}
 
-	err := api.h.checkConsistency(nextBlock, vote)
+	err := api.h.checkConsistency(nextBlock, vote, true)
 	if err != nil {
 		return "", err
 	}

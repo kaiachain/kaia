@@ -333,6 +333,16 @@ func (v *BlockValidator) validateHeader(header *types.Header, parent *types.Head
 			return err
 		}
 	}
+	// Proposal-only rules. A finalized header (withSeals) never runs them.
+	if !withSeals {
+		for _, module := range v.headerModules {
+			if pm, ok := module.(kaiax.ProposalHeaderModule); ok {
+				if err := pm.VerifyProposalHeader(header, parent); err != nil {
+					return err
+				}
+			}
+		}
+	}
 
 	// Verify the header's seal and consensus-specific fields.
 	if err := v.verifySeals(header, withSeals); err != nil {
