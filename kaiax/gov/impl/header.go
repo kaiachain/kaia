@@ -11,3 +11,7 @@ func (g *GovModule) VerifyHeader(header *types.Header, parent *types.Header) err
 func (g *GovModule) PrepareHeader(header *types.Header) error {
 	return g.Hgm.PrepareHeader(header)
 }
+
+func (g *GovModule) VerifyProposalHeader(header *types.Header, parent *types.Header) error {
+	return g.Hgm.VerifyProposalHeader(header, parent)
+}

@@ -197,16 +197,6 @@ func (h *headerGovModule) PopMyVotes(idx int) {
 	h.myVotes = append(h.myVotes[:idx], h.myVotes[idx+1:]...)
 }
 
-func (h *headerGovModule) peekMyVote() (headergov.VoteData, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	if len(h.myVotes) == 0 {
-		return nil, false
-	}
-	return h.myVotes[0], true
-}
-
 func (h *headerGovModule) myVotesSnapshot() []headergov.VoteData {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
