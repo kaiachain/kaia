@@ -410,11 +410,11 @@ func (b *CNAPIBackend) ValsetModule() valset.ValsetModule {
 }
 
 func (b *CNAPIBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, tracers.StateReleaseFunc, error) {
-	return b.cn.stateAtBlock(block, reexec, base, readOnly, preferDisk)
+	return b.cn.stateAtBlock(ctx, block, reexec, base, readOnly, preferDisk)
 }
 
 func (b *CNAPIBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (blockchain.Message, vm.BlockContext, vm.TxContext, *state.StateDB, tracers.StateReleaseFunc, error) {
-	return b.cn.stateAtTransaction(block, txIndex, reexec, base, readOnly, preferDisk)
+	return b.cn.stateAtTransaction(ctx, block, txIndex, reexec, base, readOnly, preferDisk)
 }
 
 func (b *CNAPIBackend) FeeHistory(ctx context.Context, blockCount uint64, lastBlock rpc.BlockNumber, rewardPercentiles []float64) (*big.Int, [][]*big.Int, []*big.Int, []float64, []float64, error) {

@@ -48,6 +48,9 @@ import (
 
 const defaultTimeout = 2 * time.Minute
 
+// lookupTimeout bounds the transaction lookup made after the receipt wait timed out.
+const lookupTimeout = 5 * time.Second
+
 // minEpochTimeLeft is the time before the next epoch block below which a ready
 // transition prints a warning. The onboarding portal uses the same value.
 const minEpochTimeLeft = 5 * time.Minute
@@ -262,6 +265,13 @@ func abv2Run(ctx *cli.Context, method string, nodeIdFn func(*bind.TransactOpts) 
 	fmt.Printf("sender:   %s\n", opts.From.Hex())
 	fmt.Printf("node ID:  %s\n", nodeId.Hex())
 
+	nonce, err := abv2CheckEndpoint(ec, endpoint, opts.From)
+	if err != nil {
+		return err
+	}
+	// Pin the checked nonce so a concurrent run cannot take the next one unnoticed.
+	opts.Nonce = new(big.Int).SetUint64(nonce)
+
 	caller, err := addressbookv2.NewAddressBookV2Caller(system.AddressBookAddr, ec)
 	if err != nil {
 		return err
@@ -284,10 +294,32 @@ func abv2Run(ctx *cli.Context, method string, nodeIdFn func(*bind.TransactOpts) 
 	if err != nil {
 		return err
 	}
-	if err := printAndWait(ec, tx, opts.From, ctx.Duration("timeout")); err != nil {
+	if err := printAndWait(ec, endpoint, tx, opts.From, ctx.Duration("timeout")); err != nil {
 		return err
 	}
 	return abv2PrintNodeState(caller, nodeId)
+}
+
+// abv2CheckEndpoint warns about an isolated node and returns the nonce to sign.
+func abv2CheckEndpoint(ec *client.KaiaClient, endpoint string, from common.Address) (uint64, error) {
+	ctx := context.Background()
+	latest, err := ec.NonceAt(ctx, from, nil)
+	if err != nil {
+		return 0, fmt.Errorf("get nonce of %s: %w", from.Hex(), err)
+	}
+	pending, err := ec.PendingNonceAt(ctx, from)
+	if err != nil {
+		return 0, fmt.Errorf("get pending nonce of %s: %w", from.Hex(), err)
+	}
+	// Some endpoints do not serve net_peerCount.
+	if peers, err := ec.PeerCount(ctx); err == nil && peers == 0 {
+		fmt.Printf("WARNING: the node at %s has no peers. The transaction may stay pending until a peer connects or this node produces a block.\n", endpoint)
+	}
+	if pending > latest {
+		return 0, fmt.Errorf("sender %s already has %d pending transaction(s) at %s (starting at nonce %d). "+
+			"Wait for inclusion and check the receipt before retrying (no transaction sent)", from.Hex(), pending-latest, endpoint, latest)
+	}
+	return latest, nil
 }
 
 // abv2PrintEpochWarnings prints the time left before the next epoch block and a
@@ -528,14 +560,25 @@ func dialABv2(endpoint string) (*client.KaiaClient, *addressbookv2.AddressBookV2
 	return ec, t, nil
 }
 
-func printAndWait(ec *client.KaiaClient, tx *types.Transaction, from common.Address, timeout time.Duration) error {
+func printAndWait(ec *client.KaiaClient, endpoint string, tx *types.Transaction, from common.Address, timeout time.Duration) error {
 	fmt.Printf("tx: %s\n", tx.Hash().Hex())
 	fmt.Println("waiting for receipt...")
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	receipt, err := bind.WaitMined(ctx, ec, tx)
 	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("no receipt for %s after %s; the outcome is unknown. Check the transaction hash before sending again", tx.Hash().Hex(), timeout)
+		lookupCtx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+		defer cancel()
+		_, isPending, err := ec.TransactionByHash(lookupCtx, tx.Hash())
+		switch {
+		case err != nil:
+			return fmt.Errorf("no receipt for %s after %s; the outcome is unknown. Check the transaction hash before sending again", tx.Hash().Hex(), timeout)
+		case isPending:
+			return fmt.Errorf("no receipt for %s after %s; it is still pending at %s and may be included later. Check its receipt before retrying",
+				tx.Hash().Hex(), timeout, endpoint)
+		default:
+			return fmt.Errorf("no receipt for %s after %s, but %s reports it as included in a block. Check its receipt before sending again", tx.Hash().Hex(), timeout, endpoint)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("wait for receipt: %w", err)

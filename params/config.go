@@ -62,7 +62,7 @@ var (
 		KaiaCompatibleBlock:           big.NewInt(162900480),
 		PragueCompatibleBlock:         big.NewInt(190670000),
 		OsakaCompatibleBlock:          big.NewInt(213333000),
-		PermissionlessCompatibleBlock: nil, // TODO-permissionless: set Mainnet's PermissionlessCompatibleBlock
+		PermissionlessCompatibleBlock: big.NewInt(237081600),
 		// Optional forks
 		Kip103CompatibleBlock: big.NewInt(119750400),
 		Kip103ContractAddress: common.HexToAddress("0xD5ad6D61Dd87EdabE2332607C328f5cc96aeCB95"),

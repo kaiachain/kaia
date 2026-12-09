@@ -57,7 +57,9 @@ func TestCreation(t *testing.T) {
 				{190669999, ID{Hash: checksumToBytes(0x3ab6dcda), Next: 190670000}}, // Last Kaia+Kip160 block
 				{190670000, ID{Hash: checksumToBytes(0xc00bab0e), Next: 213333000}}, // First Prague block
 				{213332999, ID{Hash: checksumToBytes(0xc00bab0e), Next: 213333000}}, // Last Prague block
-				{213333000, ID{Hash: checksumToBytes(0x89e07e3f), Next: 0}},         // First Osaka block
+				{213333000, ID{Hash: checksumToBytes(0x89e07e3f), Next: 237081600}}, // First Osaka block
+				{237081599, ID{Hash: checksumToBytes(0x89e07e3f), Next: 237081600}}, // Last Osaka block
+				{237081600, ID{Hash: checksumToBytes(0xe357e855), Next: 0}},         // First Permissionless block
 				{198489578, ID{Hash: checksumToBytes(0xc00bab0e), Next: 213333000}}, // Today Prague block
 			},
 		},
@@ -121,15 +123,16 @@ func TestCheckForkCompatibleBlock(t *testing.T) {
 		{
 			params.MainnetChainConfig,
 			[]testcase{
-				{0, expectedNums{big.NewInt(0), big.NewInt(86816005), big.NewInt(213333000)}},                  // head is Genesis block
-				{86816005, expectedNums{big.NewInt(86816005), big.NewInt(99841497), big.NewInt(213333000)}},    // head is Istanbul+London+EthTxType block
-				{99841497, expectedNums{big.NewInt(99841497), big.NewInt(119750400), big.NewInt(213333000)}},   // head is Magma block
-				{119750400, expectedNums{big.NewInt(119750400), big.NewInt(135456000), big.NewInt(213333000)}}, // head is Kore+Kip103 block
-				{135456000, expectedNums{big.NewInt(135456000), big.NewInt(147534000), big.NewInt(213333000)}}, // head is Shanghai block
-				{147534000, expectedNums{big.NewInt(147534000), big.NewInt(162900480), big.NewInt(213333000)}}, // head is Cancun+Randao block
-				{162900480, expectedNums{big.NewInt(162900480), big.NewInt(190670000), big.NewInt(213333000)}}, // head is Kaia+Kip160 block
-				{190670000, expectedNums{big.NewInt(190670000), big.NewInt(213333000), big.NewInt(213333000)}}, // head is Prague block
-				{213333000, expectedNums{big.NewInt(213333000), nil, big.NewInt(213333000)}},                   // head is Osaka block
+				{0, expectedNums{big.NewInt(0), big.NewInt(86816005), big.NewInt(237081600)}},                  // head is Genesis block
+				{86816005, expectedNums{big.NewInt(86816005), big.NewInt(99841497), big.NewInt(237081600)}},    // head is Istanbul+London+EthTxType block
+				{99841497, expectedNums{big.NewInt(99841497), big.NewInt(119750400), big.NewInt(237081600)}},   // head is Magma block
+				{119750400, expectedNums{big.NewInt(119750400), big.NewInt(135456000), big.NewInt(237081600)}}, // head is Kore+Kip103 block
+				{135456000, expectedNums{big.NewInt(135456000), big.NewInt(147534000), big.NewInt(237081600)}}, // head is Shanghai block
+				{147534000, expectedNums{big.NewInt(147534000), big.NewInt(162900480), big.NewInt(237081600)}}, // head is Cancun+Randao block
+				{162900480, expectedNums{big.NewInt(162900480), big.NewInt(190670000), big.NewInt(237081600)}}, // head is Kaia+Kip160 block
+				{190670000, expectedNums{big.NewInt(190670000), big.NewInt(213333000), big.NewInt(237081600)}}, // head is Prague block
+				{213333000, expectedNums{big.NewInt(213333000), big.NewInt(237081600), big.NewInt(237081600)}}, // head is Osaka block
+				{237081600, expectedNums{big.NewInt(237081600), nil, big.NewInt(237081600)}},                   // head is Permissionless block
 			},
 		},
 		// Kairos test cases

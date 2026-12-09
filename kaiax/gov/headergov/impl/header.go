@@ -1,6 +1,7 @@
 package impl
 
 import (
+	"errors"
 	"maps"
 	"math/big"
 	"reflect"
@@ -29,7 +30,7 @@ func (h *headerGovModule) VerifyHeader(header *types.Header, _ *types.Header) er
 
 func (h *headerGovModule) PrepareHeader(header *types.Header) error {
 	// if this node has a vote waiting to be casted, put Vote field.
-	if vote, ok := h.peekMyVote(); ok {
+	if vote, ok := h.nextCastableVote(header.Number.Uint64()); ok {
 		voteBytes, err := vote.ToVoteBytes()
 		if err != nil {
 			return err
@@ -99,14 +100,107 @@ func (h *headerGovModule) VerifyVote(header *types.Header) error {
 	}
 
 	// In single mode, only the governing node can write header.Vote after Permissionless.
-	params := h.GetParamSet(blockNum)
-	if h.ChainConfig.IsPermissionlessForkEnabled(new(big.Int).SetUint64(blockNum)) &&
-		params.GovernanceMode == "single" &&
-		vote.Voter() != params.GoverningNode {
-		return ErrVotePermissionDenied
+	if h.ChainConfig.IsPermissionlessForkEnabled(new(big.Int).SetUint64(blockNum)) {
+		if err := h.checkVoteAuthority(blockNum, vote.Voter()); err != nil {
+			return err
+		}
 	}
 
-	return h.checkConsistency(blockNum, vote)
+	return h.checkConsistency(blockNum, vote, false)
+}
+
+// VerifyProposalHeader checks the vote of a consensus proposal before this node prepares it.
+// In single mode the vote must come from the governing node, and a governing node successor
+// must be a council member, at every height.
+func (h *headerGovModule) VerifyProposalHeader(header *types.Header, _ *types.Header) error {
+	if header.Number.Uint64() == 0 || len(header.Vote) == 0 {
+		return nil
+	}
+
+	var (
+		vb       headergov.VoteBytes = header.Vote
+		blockNum                     = header.Number.Uint64()
+	)
+
+	vote, err := vb.ToVoteData()
+	if err != nil {
+		return err
+	}
+	err = h.checkVoteAuthority(blockNum, vote.Voter())
+	if err == nil {
+		err = h.checkConsistency(blockNum, vote, true)
+	}
+	if err != nil {
+		logger.Error("Refusing proposal with a disallowed governance vote", "num", blockNum, "voter", vote.Voter(),
+			"name", vote.Name(), "governingNode", h.GetParamSet(blockNum).GoverningNode, "err", err)
+	}
+	return err
+}
+
+// checkVoteAuthority returns ErrVotePermissionDenied if, in single mode, voter is not the
+// governing node at blockNum.
+func (h *headerGovModule) checkVoteAuthority(blockNum uint64, voter common.Address) error {
+	params := h.GetParamSet(blockNum)
+	if params.GovernanceMode == "single" && voter != params.GoverningNode {
+		return ErrVotePermissionDenied
+	}
+	return nil
+}
+
+// nextCastableVote returns the first queued vote that a proposal at blockNum may carry.
+// A queued vote that breaks a vote rule at blockNum and at the next block of the current head is
+// removed from the queue, so it is never cast later without the operator voting again. A vote that cannot be checked (for example,
+// the council lookup failed) stays queued and is checked again for the next block.
+func (h *headerGovModule) nextCastableVote(blockNum uint64) (headergov.VoteData, bool) {
+	for _, vote := range h.myVotesSnapshot() {
+		err := h.checkCastable(blockNum, vote)
+		if err == nil {
+			return vote, true
+		}
+		if isVoteRuleError(err) && h.breaksRuleAtNextBlock(blockNum, vote) {
+			logger.Warn("Dropping queued vote", "num", blockNum, "name", vote.Name(), "value", vote.Value(), "err", err)
+			h.removeMyVote(vote)
+		} else {
+			logger.Warn("Skipping queued vote for this block", "num", blockNum, "name", vote.Name(), "err", err)
+		}
+	}
+	return nil, false
+}
+
+// breaksRuleAtNextBlock reports whether vote also breaks a vote rule at the block after the
+// current head. A block may be prepared for a height the chain has already passed; a vote queued
+// in the meantime is checked against the current height before it is dropped.
+func (h *headerGovModule) breaksRuleAtNextBlock(blockNum uint64, vote headergov.VoteData) bool {
+	next := h.Chain.CurrentBlock().NumberU64() + 1
+	if next == blockNum {
+		return true
+	}
+	return isVoteRuleError(h.checkCastable(next, vote))
+}
+
+// isVoteRuleError reports whether err means that the vote breaks a vote rule, as opposed to a
+// failure to evaluate the rule.
+func isVoteRuleError(err error) bool {
+	for _, ruleErr := range []error{
+		ErrDeprecatedVote, ErrVotePermissionDenied, ErrInvalidKeyValue, ErrLowerBoundBaseFee,
+		ErrUpperBoundBaseFee, ErrGovNodeInValSetVoteValue, ErrGovNodeNotInValSetList,
+	} {
+		if errors.Is(err, ruleErr) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkCastable returns an error if a proposal at blockNum may not carry vote.
+func (h *headerGovModule) checkCastable(blockNum uint64, vote headergov.VoteData) error {
+	if gov.DeprecatedAt(vote.Name(), h.ChainConfig.Rules(new(big.Int).SetUint64(blockNum))) {
+		return ErrDeprecatedVote
+	}
+	if err := h.checkVoteAuthority(blockNum, vote.Voter()); err != nil {
+		return err
+	}
+	return h.checkConsistency(blockNum, vote, true)
 }
 
 // VerifyGov checks the following:
@@ -154,7 +248,9 @@ func (h *headerGovModule) VerifyGov(header *types.Header) error {
 }
 
 // checkConsistency checks if vote values are consistent with chain states such as other parameters and validator set.
-func (h *headerGovModule) checkConsistency(blockNum uint64, vote headergov.VoteData) error {
+// strict applies the Permissionless rules before the fork as well. Import passes false; the
+// proposal path, block preparation and the vote API pass true.
+func (h *headerGovModule) checkConsistency(blockNum uint64, vote headergov.VoteData, strict bool) error {
 	switch vote.Name() {
 	case gov.GovernanceGoverningNode:
 		params := h.GetParamSet(blockNum)
@@ -172,11 +268,11 @@ func (h *headerGovModule) checkConsistency(blockNum uint64, vote headergov.VoteD
 		if !slices.Contains(council, params.GoverningNode) {
 			return ErrGovNodeNotInValSetList
 		}
-		if !h.ChainConfig.IsPermissionlessForkEnabled(new(big.Int).SetUint64(blockNum)) {
+		if !strict && !h.ChainConfig.IsPermissionlessForkEnabled(new(big.Int).SetUint64(blockNum)) {
 			return nil
 		}
 
-		// After Permissionless only the governing node may vote, so a successor outside the council could never vote again.
+		// Only the governing node may vote, so a successor outside the council could never vote again.
 		newNode, ok := vote.Value().(common.Address)
 		if !ok || common.EmptyAddress(newNode) {
 			return ErrInvalidKeyValue

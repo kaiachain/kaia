@@ -62,6 +62,10 @@ The node-id is derived from the key.
 
 The node key address pays the gas, so it needs a small KAIA balance.
 
+If the endpoint reports zero peers, `valops` warns and continues. A single-validator node can include the transaction itself. On a multi-node network, use `--endpoint <RPC URL>` to submit through a connected node. The peer check is skipped if the endpoint does not serve `net_peerCount`.
+
+If the endpoint reports a pending transaction from the sender, `valops` stops before sending. Wait for inclusion and check the receipt. If a previous attempt appears stuck, look up its hash on a connected node. Retry through that node only for the same operation and only if it still reports the original nonce as next. If it already sees the original transaction pending, `valops` refuses to send. If it sees it mined, a rerun can use a new nonce.
+
 ### Registration signature (offline)
 
 `sign-create-node` signs the node-ID ownership proof that `AddressBookV2.createNode` requires. It is offline and takes the key the same way as the on-chain commands (`--datadir` or `--private-key`).
@@ -174,13 +178,22 @@ state:    CandReady
 suspended: false
 ```
 
-The `epoch` line and any `WARNING:` lines appear only for `ready-candidate` and `ready-validator`; `ready-validator` also prints a `timeout:` line when the node has an idle timeout. `state` and `suspended` are read from AddressBookV2 after the receipt.
+The `epoch` line and timing warnings appear only for `ready-candidate` and `ready-validator`. `ready-validator` also prints a `timeout:` line when the node has an idle timeout. `state` and `suspended` are read from AddressBookV2 after the receipt.
+
+Any on-chain command can print this warning and continue:
+
+```
+WARNING: the node at <endpoint> has no peers. The transaction may stay pending until a peer connects or this node produces a block.
+```
 
 On failure:
 
 ```
 pre-flight check reverted: <revert reason> (no transaction sent)
 sender 0x9a3f... needs <amount> KAIA for gas but holds <balance> KAIA; send KAIA to this address (no transaction sent)
+sender 0x9a3f... already has 1 pending transaction(s) at <endpoint> (starting at nonce 12). Wait for inclusion and check the receipt before retrying (no transaction sent)
 transaction failed: <revert reason>
+no receipt for 0xabc123... after 2m0s; it is still pending at <endpoint> and may be included later. Check its receipt before retrying
+no receipt for 0xabc123... after 2m0s, but <endpoint> reports it as included in a block. Check its receipt before sending again
 no receipt for 0xabc123... after 2m0s; the outcome is unknown. Check the transaction hash before sending again
 ```

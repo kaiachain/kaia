@@ -64,6 +64,15 @@ type HeaderModule interface {
 	PrepareHeader(header *types.Header) error
 }
 
+// ProposalHeaderModule adds checks that apply only when this node admits a consensus
+// proposal, before it signs a PREPARE for it. They are never run when a finalized
+// block or header is imported, so they cannot make this node reject a block that the
+// rest of the network has committed.
+type ProposalHeaderModule interface {
+	// VerifyProposalHeader runs after VerifyHeader passed for the same proposal.
+	VerifyProposalHeader(header *types.Header, parent *types.Header) error
+}
+
 // Any component or module that accommodate header modules.
 type HeaderModuleHost interface {
 	RegisterHeaderModule(modules ...HeaderModule)
