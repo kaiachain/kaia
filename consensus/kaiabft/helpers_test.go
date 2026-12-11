@@ -49,6 +49,8 @@ type fakeChain struct {
 	cfg     *params.ChainConfig
 	headers map[common.Hash]*types.Header
 	current *types.Block
+	// header, when set, is a header head apart from the block head (current).
+	header *types.Header
 	// proposalHeader, when set, stands in for the proposal header validation
 	// of the chain (BlockValidator.ValidateProposalHeader and its modules).
 	proposalHeader func(*types.Header) error
@@ -71,7 +73,12 @@ func (c *fakeChain) GetHeader(hash common.Hash, _ uint64) *types.Header { return
 
 func (c *fakeChain) CurrentBlock() *types.Block { return c.current }
 
-func (c *fakeChain) CurrentHeader() *types.Header { return c.current.Header() }
+func (c *fakeChain) CurrentHeader() *types.Header {
+	if c.header != nil {
+		return c.header
+	}
+	return c.current.Header()
+}
 
 func permissionlessConfig() *params.ChainConfig {
 	return &params.ChainConfig{PermissionlessCompatibleBlock: big.NewInt(0)}

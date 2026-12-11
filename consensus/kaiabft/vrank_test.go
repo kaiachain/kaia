@@ -123,3 +123,27 @@ func TestDevParity_ProposerSelfAcceptReachesVRank(t *testing.T) {
 	b.stopPrepreparedRelay()
 	requireNoMoreRelayed(t, got)
 }
+
+// The relay runs exactly while the engine is started: an accepted PRE-PREPARE
+// reaches VRank once per run, and none does while the engine is stopped.
+func TestDevParity_VRankRelayFollowsLifecycle(t *testing.T) {
+	genesis := newEmptyBlock(0, common.Hash{})
+	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: genesis})
+	got := recordVRank(t, b)
+	accept := func(round int64) *types.Block {
+		block := newEmptyBlock(1, genesis.Hash())
+		b.eventMux.Post(prepreparedEvent{Block: block, View: &bft.View{Sequence: big.NewInt(1), Round: big.NewInt(round)}})
+		return block
+	}
+
+	require.NoError(t, b.Start(b.chain, nil))
+	requireRelayed(t, got, accept(0), 1, 0)
+	require.NoError(t, b.Stop())
+
+	accept(1)
+
+	require.NoError(t, b.Start(b.chain, nil))
+	requireRelayed(t, got, accept(2), 1, 2)
+	require.NoError(t, b.Stop())
+	requireNoMoreRelayed(t, got)
+}
