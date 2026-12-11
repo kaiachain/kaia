@@ -17,6 +17,7 @@
 package backend
 
 import (
+	"context"
 	"fmt"
 	"math/big"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/kaiachain/kaia/crypto"
 	staking_mock "github.com/kaiachain/kaia/kaiax/staking/mock"
 	"github.com/kaiachain/kaia/params"
+	"github.com/kaiachain/kaia/work"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,13 +54,15 @@ import (
 // re-import being rejected with "invalid merkle root".
 func TestProposerRewardbaseIsFinalBeforeExecution(t *testing.T) {
 	for _, permissionless := range []bool{false, true} {
-		t.Run(fmt.Sprintf("permissionless=%v", permissionless), func(t *testing.T) {
-			testProposerRewardbaseIsFinalBeforeExecution(t, permissionless)
-		})
+		for _, cached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("permissionless=%v/cached=%v", permissionless, cached), func(t *testing.T) {
+				testProposerRewardbaseIsFinalBeforeExecution(t, permissionless, cached)
+			})
+		}
 	}
 }
 
-func testProposerRewardbaseIsFinalBeforeExecution(t *testing.T, permissionless bool) {
+func testProposerRewardbaseIsFinalBeforeExecution(t *testing.T, permissionless, cached bool) {
 	const (
 		validatorCount = 4
 		minStake       = uint64(5_000_000)
@@ -151,11 +155,37 @@ func testProposerRewardbaseIsFinalBeforeExecution(t *testing.T, permissionless b
 	assert.Equal(t, registered, block.Header().Rewardbase, "FinalizeState must not change the reward address after execution")
 	sealed := sealBlock(engine, block)
 
-	// 4. Import re-executes the block from the parent state with the sealed header, exactly
-	// as every validator does. A header/execution mismatch fails here with "invalid merkle root".
+	// The KaiaBFT follower processes the proposed header before consuming
+	// its cached state on import. The uncached case re-executes on import.
+	if cached {
+		proposal, err := engine.updateBlock(block)
+		require.NoError(t, err)
+		require.Equal(t, sealed.Hash(), proposal.Hash())
+		parentState, err := chain.PrunableStateAt(parent.Root(), parent.NumberU64())
+		require.NoError(t, err)
+		executor := work.NewDefaultExecutor(chain.Config(), chain, common.Address{}, chain.VMConfig())
+		require.NoError(t, executor.ResetWithState(parentState, proposal.Header()))
+		result, err := executor.ProcessBlock(context.Background(), proposal.Transactions())
+		require.NoError(t, err)
+		entry := &blockchain.SpeculativeResult{
+			State:       result.State,
+			Receipts:    result.Receipts,
+			Logs:        result.Logs,
+			UsedGas:     result.UsedGas,
+			ReceiptHash: types.DeriveReceiptsRoot(result.Receipts, sealed.Number()),
+			Bloom:       types.CreateBloom(result.Receipts),
+		}
+		require.NoError(t, chain.Validator().ValidateStateWithCache(sealed, entry))
+		chain.SpeculativeCache().Reserve(proposal.Hash()).Complete(entry, nil)
+	}
 	_, err = chain.InsertChain(types.Blocks{sealed})
 	require.NoError(t, err, "a block produced by this node must be replayable from its own header")
 	require.Equal(t, sealed.Hash(), chain.CurrentBlock().Hash())
+	if cached {
+		require.EqualValues(t, 1, chain.SpeculativeCache().Hits())
+	} else {
+		require.Zero(t, chain.SpeculativeCache().Hits())
+	}
 
 	// 5. The fee credit went to the sealed reward address and nowhere else.
 	imported, err := chain.StateAt(chain.CurrentBlock().Root())
