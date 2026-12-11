@@ -967,6 +967,7 @@ func (m *machine) proposal() bft.Proposal {
 func (m *machine) acceptPreprepare(pp *bft.Preprepare) {
 	m.consensusTimestamp = time.Now()
 	m.preprepare = pp
+	m.postPrepreparedEvent(pp)
 }
 
 func (m *machine) setState(s uint64) {
