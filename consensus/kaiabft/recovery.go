@@ -483,8 +483,8 @@ func (m *machine) verifyRecoveryJustification(pp *bft.Preprepare) (*bft.Prepared
 
 // verifyLockedProposalExecution executes the locked block once per height, so
 // that a lock on a block this node never imported cannot refuse recovery from
-// a value known bad elsewhere. A failure is recorded by the chain and read
-// back through isHashLocked.
+// a value known bad elsewhere. A failure is recorded by the chain and releases
+// the lock together with its prepared certificate.
 func (m *machine) verifyLockedProposalExecution() {
 	locked := m.lockedHash
 	var block *types.Block
@@ -502,6 +502,11 @@ func (m *machine) verifyLockedProposalExecution() {
 	if err == nil || m.b.hasBadProposal(locked) {
 		// A definite result; a failure to execute at all is retried later.
 		m.executedProposals[locked] = struct{}{}
+	}
+	if err != nil && m.b.hasBadProposal(locked) {
+		// A confirmed execution failure invalidates both the lock and its
+		// certificate. A transient error leaves them in place for retry.
+		m.unlockHash()
 	}
 	if err != nil {
 		logger.Warn("Locked proposal fails execution", "hash", locked, "released", !m.isHashLocked(), "err", err)

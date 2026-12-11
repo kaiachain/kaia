@@ -483,6 +483,83 @@ func TestRecoveryLockedNodeExecutesLockBeforeRefusing(t *testing.T) {
 	}
 }
 
+// A confirmed execution failure releases the old certificate so the next
+// round change can advertise the replacement, even if its round is lower.
+func TestRecoveryRoundChangeClaimsReplacementCertificate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newRecoveryNet(t, 4, permissionlessConfig())
+		n := s.nodes[2]
+		valid := n.proposal(1)
+		replacement := &bft.PreparedCertificate{View: viewAt(1, 0), Proposal: valid}
+		for _, voter := range s.nodes[:3] {
+			replacement.Messages = append(replacement.Messages, voter.signVote(bft.MsgPrepare, replacement.View, valid))
+		}
+		require.NoError(t, n.m.verifyPreparedCertificate(replacement, viewAt(1, 2)))
+
+		n.m.catchUpRound(viewAt(1, 1))
+		old := n.proposal(2)
+		n.m.adoptPreparedCertificate(&bft.PreparedCertificate{View: viewAt(1, 1), Proposal: old})
+		n.chain.badExec[old.Hash()] = true
+		n.m.verifyLockedProposalExecution()
+		require.True(t, n.chain.HasBadBlock(old.Hash()))
+		require.Equal(t, common.Hash{}, n.m.lockedHash)
+		require.Nil(t, n.m.preparedCertificate)
+		n.m.adoptPreparedCertificate(replacement)
+
+		n.m.sendRoundChange(big.NewInt(2))
+		s.drain()
+		for _, msg := range s.sentRoundChanges() {
+			if msg.Address != n.b.address {
+				continue
+			}
+			var rc bft.RoundChange
+			require.NoError(t, msg.Decode(&rc))
+			require.Equal(t, viewAt(1, 2), rc.View)
+			require.NotNil(t, rc.Prepared)
+			require.Equal(t, valid.Hash(), rc.Prepared.Digest)
+			require.Equal(t, replacement.View.Round, rc.Prepared.Round)
+			return
+		}
+		t.Fatal("missing round change from the recovering validator")
+	})
+}
+
+// A lock that fails execution is released together with its prepared
+// certificate, so that a certificate of the same round can be adopted. A
+// failure to execute at all keeps both.
+func TestRecoveryBadLockReleasesPreparedCertificate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newRecoveryNet(t, 4, permissionlessConfig())
+		x, rcc, _ := recoveryRound(t, s)
+		c := s.nodes[2]
+		own := c.m.preparedCertificate
+		require.NotNil(t, own)
+		kept := *own // view, proposal and signed votes
+		require.Equal(t, x.Hash(), own.Proposal.Hash())
+
+		c.chain.executionError = errors.New("parent state temporarily unavailable")
+		c.m.verifyLockedProposalExecution()
+		require.NotNil(t, c.m.preparedCertificate, "a transient failure keeps the certificate")
+		require.Equal(t, kept, *c.m.preparedCertificate, "a transient failure keeps the certificate with its votes")
+		require.Equal(t, x.Hash(), c.m.lockedHash)
+		c.chain.executionError = nil
+
+		c.chain.badExec[x.Hash()] = true
+		w := s.nodes[1].proposal(3)
+		fresh := &bft.Preprepare{View: viewAt(1, 1), Proposal: w, RoundChangeCertificate: rcc}
+		require.NoError(t, c.m.handleMsg(s.nodes[1].signPreprepare(fresh)))
+		require.True(t, c.chain.HasBadBlock(x.Hash()))
+		require.Nil(t, c.m.preparedCertificate, "the certificate goes with the bad lock")
+		require.Equal(t, common.Hash{}, c.m.lockedHash)
+
+		// A certificate at the round of the released one is now adopted.
+		sameRound := &bft.PreparedCertificate{View: viewAt(1, own.View.Round.Int64()), Proposal: w}
+		c.m.adoptPreparedCertificate(sameRound)
+		require.Equal(t, sameRound, c.m.preparedCertificate, "the certificate of the same round is adopted")
+		require.Equal(t, w.Hash(), c.m.lockedHash)
+	})
+}
+
 // The highest claim wins: with X claimed at round 0 and Z at round 1 in the
 // same quorum, only Z with Z@1 votes is justified.
 func TestRecoveryHighestClaimSelection(t *testing.T) {
