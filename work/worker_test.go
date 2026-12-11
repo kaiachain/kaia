@@ -27,6 +27,7 @@ import (
 	"github.com/kaiachain/kaia/blockchain"
 	"github.com/kaiachain/kaia/blockchain/state"
 	"github.com/kaiachain/kaia/blockchain/types"
+	"github.com/kaiachain/kaia/blockchain/vm"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/consensus"
 	consensusmocks "github.com/kaiachain/kaia/consensus/mocks"
@@ -56,6 +57,7 @@ func (b *testBackend) ReBroadcastTxs(types.Transactions)       {}
 // The parent block has parentTime. If gate is not nil, commitNewWork stays in Pending until gate is closed.
 func newTestWorker(t *testing.T, ctrl *gomock.Controller, engine consensus.Engine, finalizeCh <-chan *consensus.ExecutionResult, mux *event.TypeMux, parentTime int64, gate <-chan struct{}) (w *worker, taken <-chan struct{}) {
 	chain := mocks.NewMockBlockChain(ctrl)
+	chain.EXPECT().VMConfig().Return(vm.Config{}).AnyTimes()
 	chain.EXPECT().CurrentBlock().Return(types.NewBlockWithHeader(&types.Header{Number: big.NewInt(0), Time: big.NewInt(parentTime)})).AnyTimes()
 	chain.EXPECT().Validator().Return(&fakeValidator{}).AnyTimes()
 	// commitNewWork stops at Pending.
