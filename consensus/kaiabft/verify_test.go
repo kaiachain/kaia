@@ -28,6 +28,9 @@ import (
 	"github.com/kaiachain/kaia/consensus/bft"
 	"github.com/kaiachain/kaia/consensus/mocks"
 	"github.com/kaiachain/kaia/crypto"
+	"github.com/kaiachain/kaia/kaiax/gov"
+	"github.com/kaiachain/kaia/kaiax/gov/headergov"
+	headergov_impl "github.com/kaiachain/kaia/kaiax/gov/headergov/impl"
 	valset_mock "github.com/kaiachain/kaia/kaiax/valset/mock"
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/storage/database"
@@ -153,4 +156,73 @@ func TestBodyInvalidProposalSkipsSpeculativeExecution(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid GasPrice")
 	assert.False(t, b.specCache.HasUsable(block.Hash()), "no speculative entry may be reserved for a rejected body")
 	assert.Equal(t, int64(1), m.round.Int64(), "the rejection must move to the next round")
+}
+
+// A proposal whose header carries a governance vote the proposer may not cast
+// is refused by the proposal header validation of the chain (the vote
+// authority check on the proposal path). The engine must honour that refusal
+// for a proposal it receives: no PREPARE and a ROUND CHANGE. The rule itself is tested where it lives, in
+// kaiax/gov/headergov and blockchain; here the chain is a fake that applies it
+// to the vote in the header, and the test pins what the engine does with the
+// answer.
+func TestProposalWithDisallowedVoteIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refused bool
+	}{
+		{"vote from a validator without authority", true},
+		{"same proposal, vote allowed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			genesis := newEmptyBlock(0, common.Hash{})
+			chain := &fakeChain{cfg: legacyConfig(), current: genesis, headers: map[common.Hash]*types.Header{genesis.Hash(): genesis.Header()}}
+			b, key := newTestBackend(t, chain)
+			self := crypto.PubkeyToAddress(key.PublicKey)
+			proposerKey, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			proposer := crypto.PubkeyToAddress(proposerKey.PublicKey)
+
+			vote, err := headergov.NewVoteData(proposer, string(gov.GovernanceUnitPrice), uint64(100)).ToVoteBytes()
+			require.NoError(t, err)
+			var checked int
+			chain.proposalHeader = func(h *types.Header) error {
+				checked++
+				require.Equal(t, []byte(vote), h.Vote, "the header under validation is the proposed one")
+				if tc.refused {
+					return headergov_impl.ErrVotePermissionDenied
+				}
+				return nil
+			}
+
+			mValset := valset_mock.NewMockValsetModule(ctrl)
+			mValset.EXPECT().GetProposer(gomock.Any(), gomock.Any()).Return(proposer, nil).AnyTimes()
+			b.valsetModule = mValset
+
+			block := types.NewBlock(&types.Header{Number: big.NewInt(10), ParentHash: genesis.Hash(), Time: big.NewInt(0), Vote: vote}, nil, nil)
+			m := newTestMachine(b, 10, 0, nil, []common.Address{self, proposer})
+			defer m.stopTimer()
+			m.state = stateAcceptRequest
+			m.proposer = proposer
+			msgs, stop := captureMessages(b)
+			defer stop()
+
+			pp := &bft.Preprepare{View: &bft.View{Sequence: big.NewInt(10), Round: big.NewInt(0)}, Proposal: block}
+			err = m.handlePreprepare(&wireMessage{Code: bft.MsgPreprepare, Msg: mustEncode(t, pp)}, proposer)
+			require.Equal(t, 1, checked, "the proposal header validation runs once")
+
+			if !tc.refused {
+				require.NoError(t, err)
+				assert.Equal(t, statePreprepared, m.state)
+				assert.Equal(t, uint64(bft.MsgPrepare), recvMessage(t, b, msgs).Code)
+				return
+			}
+			require.ErrorIs(t, err, headergov_impl.ErrVotePermissionDenied)
+			assert.NotEqual(t, statePreprepared, m.state, "a refused proposal is not accepted")
+			assert.Nil(t, m.preprepare)
+			assert.Equal(t, int64(1), m.round.Int64(), "the refusal moves the node to the next round")
+			assert.Equal(t, uint64(bft.MsgRoundChange), recvMessage(t, b, msgs).Code)
+			expectNoMessage(t, msgs)
+		})
+	}
 }

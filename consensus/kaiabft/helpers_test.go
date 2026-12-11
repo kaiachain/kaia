@@ -49,6 +49,9 @@ type fakeChain struct {
 	cfg     *params.ChainConfig
 	headers map[common.Hash]*types.Header
 	current *types.Block
+	// proposalHeader, when set, stands in for the proposal header validation
+	// of the chain (BlockValidator.ValidateProposalHeader and its modules).
+	proposalHeader func(*types.Header) error
 }
 
 func (c *fakeChain) Config() *params.ChainConfig { return c.cfg }
@@ -57,7 +60,12 @@ func (c *fakeChain) HasBadBlock(common.Hash) bool { return false }
 
 func (c *fakeChain) ValidateHeader(*types.Header) error { return nil }
 
-func (c *fakeChain) ValidateProposalHeader(*types.Header) error { return nil }
+func (c *fakeChain) ValidateProposalHeader(header *types.Header) error {
+	if c.proposalHeader != nil {
+		return c.proposalHeader(header)
+	}
+	return nil
+}
 
 func (c *fakeChain) GetHeader(hash common.Hash, _ uint64) *types.Header { return c.headers[hash] }
 
