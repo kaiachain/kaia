@@ -221,6 +221,17 @@ func TestWorkerClose(t *testing.T) {
 	}
 }
 
+type headRecordingEngine struct {
+	consensus.Engine
+	consensus.Handler
+	heads chan struct{}
+}
+
+func (e *headRecordingEngine) NewChainHead() error {
+	e.heads <- struct{}{}
+	return nil
+}
+
 // Tests that the update loop doesn't deadlock posting its own ChainHeadEvent when chainHeadCh is full.
 // The loop is the only reader of chainHeadCh, so it must not block sending to it.
 func TestWorkerPostOwnChainHeadWithFullChannel(t *testing.T) {
@@ -233,7 +244,12 @@ func TestWorkerPostOwnChainHeadWithFullChannel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			engine := consensusmocks.NewMockEngine(ctrl)
+			// The worker forwards the queued heads, its own mined head and the next import.
+			wantHeads := tc.queued + 2
+			engine := &headRecordingEngine{
+				Engine: consensusmocks.NewMockEngine(ctrl),
+				heads:  make(chan struct{}, wantHeads),
+			}
 			chain := mocks.NewMockBlockChain(ctrl)
 			var txsFeed, headFeed, sideFeed event.Feed
 
@@ -301,6 +317,14 @@ func TestWorkerPostOwnChainHeadWithFullChannel(t *testing.T) {
 			case <-posted:
 			case <-time.After(time.Second):
 				t.Fatal("mined block's chain events weren't posted")
+			}
+			deadline := time.After(3 * time.Second)
+			for i := 0; i < wantHeads; i++ {
+				select {
+				case <-engine.heads:
+				case <-deadline:
+					t.Fatalf("consensus received %d of %d head notifications", i, wantHeads)
+				}
 			}
 		})
 	}
