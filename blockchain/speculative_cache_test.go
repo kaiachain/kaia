@@ -21,7 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/kaiachain/kaia/common"
+	"github.com/kaiachain/kaia/consensus/faker"
+	valsetmock "github.com/kaiachain/kaia/kaiax/valset/mock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -185,4 +188,42 @@ func TestSpeculativeCache_HitClearsEntry(t *testing.T) {
 	got2 := cache.TryGet(hash, time.Second)
 	assert.Nil(t, got2)
 	assert.Equal(t, uint64(1), cache.Hits())
+}
+
+// A rewind must leave no speculative result behind, whether the result was
+// completed before the rewind, completed after it, or reserved while the
+// rewind was restarting the modules.
+func TestSetHeadInvalidatesSpeculativeReservations(t *testing.T) {
+	for _, phase := range []string{"complete before rewind", "complete after rewind", "reserve during rewind"} {
+		t.Run(phase, func(t *testing.T) {
+			_, chain, err := newCanonical(faker.NewFaker(), 2, true)
+			require.NoError(t, err)
+			defer chain.Stop()
+
+			hash := chain.CurrentBlock().Hash()
+			entry := chain.specCache.Reserve(hash)
+			switch phase {
+			case "complete before rewind":
+				entry.Complete(&SpeculativeResult{}, nil)
+			case "reserve during rewind":
+				module := valsetmock.NewMockValsetModule(gomock.NewController(t))
+				module.EXPECT().Stop()
+				module.EXPECT().RewindTo(gomock.Any()).AnyTimes()
+				module.EXPECT().RewindDelete(gomock.Any(), gomock.Any()).AnyTimes()
+				module.EXPECT().Start().DoAndReturn(func() error {
+					entry = chain.specCache.Reserve(hash)
+					return nil
+				})
+				chain.rewindableModules = append(chain.rewindableModules, module)
+			}
+			require.NoError(t, chain.SetHead(1))
+			entry.Complete(&SpeculativeResult{}, nil)
+			require.Nil(t, chain.specCache.TryGet(hash, 0))
+
+			// A fresh reservation at the same hash remains usable.
+			fresh := &SpeculativeResult{UsedGas: 1}
+			chain.specCache.Reserve(hash).Complete(fresh, nil)
+			require.Same(t, fresh, chain.specCache.TryGet(hash, 0))
+		})
+	}
 }

@@ -549,6 +549,12 @@ func (bc *BlockChain) SetHead(head uint64) error {
 func (bc *BlockChain) setHeadBeyondRoot(head uint64, root common.Hash, repair bool) (uint64, error) {
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
+	// A speculative result is looked up by block hash alone, and its state was
+	// built on the chain as it was before the rewind. Drop it, so that a block
+	// imported again after the rewind is executed again. The deferred call runs
+	// before bc.mu is released, so it also drops a reservation made while the
+	// rewind was running (the modules are restarted inside this function).
+	defer bc.specCache.Clear()
 
 	// Track the block number of the requested root hash
 	var rootNumber uint64 // (no root == always 0)
