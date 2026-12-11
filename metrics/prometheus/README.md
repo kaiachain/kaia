@@ -1,19 +1,13 @@
-**go-metrics-prometheus**
-[![Build Status](https://api.travis-ci.org/deathowl/go-metrics-prometheus.svg)](https://travis-ci.org/deathowl/go-metrics-prometheus)
+# Prometheus collection
 
-This is a reporter for the go-metrics library which will post the metrics to the prometheus client registry . It just updates the registry, taking care of exporting the metrics is still your responsibility.
+Start the node with `--metrics --prometheus` to serve `/metrics`. The Prometheus
+Go client gathers node metrics alongside its default Go and process collectors.
+Kaia publishes a snapshot every three seconds. Each scrape during that interval
+reads the same snapshot.
 
-
-Usage:
-
-```
-
-	import "github.com/deathowl/go-metrics-prometheus"
-	import "github.com/prometheus/client_golang/prometheus"
-
-    	prometheusRegistry := prometheus.NewRegistry()
-        metricsRegistry := metrics.NewRegistry()
-        pClient := NewPrometheusProvider(metricsRegistry, "test", "subsys", prometheusRegistry, 1*time.Second)
-        go pClient.UpdatePrometheusMetrics()
-```
-
+Node series use the `klaytn_` prefix and gauge type. Integer counters
+can decrease or reset. Meters publish a one-minute exponential moving average
+updated every five seconds. Timers publish sampled durations in nanoseconds as
+a mean and six percentile gauges. A hybrid timer publishes a duration rate and
+an interval maximum. Sampled histograms first appear after an observation and
+publish the final entry in reservoir heap order.

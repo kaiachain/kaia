@@ -21,7 +21,7 @@ import (
 
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 var (

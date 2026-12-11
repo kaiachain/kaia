@@ -24,9 +24,9 @@ package cn
 
 import (
 	"github.com/kaiachain/kaia/consensus"
+	"github.com/kaiachain/kaia/metrics"
 	metricutils "github.com/kaiachain/kaia/metrics/utils"
 	"github.com/kaiachain/kaia/networks/p2p"
-	"github.com/rcrowley/go-metrics"
 )
 
 var (
