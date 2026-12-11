@@ -310,14 +310,22 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 		return errNotFromProposer
 	}
 
-	// Start speculative execution before verify so the tx-root derivation
-	// below overlaps execution; the result is consumed only after the full
-	// InsertChain validation.
+	// The cheap, stateless checks (bad-block blacklist and the import body
+	// rules) run first, so a body-invalid proposal is rejected before any
+	// speculative work, as dev keeps them at the top of istanbul's Verify.
+	if err := m.b.verifyPrework(pp.Proposal); err != nil {
+		m.sendNextRoundChange("handlePreprepare: verification failure")
+		return err
+	}
+
+	// Start speculative execution before the header verification so the
+	// header validation below overlaps execution; the result is consumed only
+	// after the full InsertChain validation.
 	if m.state == stateAcceptRequest && !m.isHashLocked() && !m.isProposer() {
 		m.b.startSpeculativeExecution(pp.Proposal)
 	}
 
-	if duration, err := m.b.verify(pp.Proposal); err != nil {
+	if duration, err := m.b.verifyHeader(pp.Proposal); err != nil {
 		if err == consensus.ErrFutureBlock {
 			// Keep the in-flight execution; the retry reuses it.
 			m.stopFuturePreprepareTimer()
