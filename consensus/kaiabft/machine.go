@@ -750,7 +750,7 @@ func (m *machine) sendPreprepare(request *bft.Request) {
 	if err != nil {
 		return
 	}
-	msg := &bft.Message{
+	msg := &wireMessage{
 		Hash: request.Proposal.ParentHash(),
 		Code: bft.MsgPreprepare,
 		Msg:  encoded,
@@ -873,7 +873,7 @@ func (m *machine) broadcastMsg(msg *wireMessage) {
 	}
 }
 
-func (m *machine) signPayload(msg *bft.Message) []byte {
+func (m *machine) signPayload(msg *wireMessage) []byte {
 	msg.Address = m.b.address
 	msg.CommittedSeal = []byte{}
 	// A COMMIT seal signs the digest carried in the message's own subject (the
@@ -883,7 +883,7 @@ func (m *machine) signPayload(msg *bft.Message) []byte {
 	if msg.Code == bft.MsgCommit {
 		var sub *bft.Subject
 		if err := msg.Decode(&sub); err != nil {
-			return
+			return nil
 		}
 		seal, err := m.b.sign(m.b.committedSealPreimage(sub.View, sub.Digest))
 		if err != nil {
