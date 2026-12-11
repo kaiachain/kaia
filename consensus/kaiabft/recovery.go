@@ -42,8 +42,9 @@ import (
 //  4. The proposer of round r' embeds the stripped ROUND CHANGE quorum and the
 //     votes of the highest claim; its proposal must be that claim's value.
 //  5. A receiver accepts a justified PRE-PREPARE regardless of its own lock,
-//     adopts a strictly newer certificate, and keeps its lock until a PREPARE
-//     quorum at the new round replaces it. A receiver without a lock also
+//     adopts a strictly newer certificate (or, once its own lock is known
+//     bad, one of an equal or lower round), and keeps a valid lock until a
+//     PREPARE quorum at the new round replaces it. A receiver without a lock also
 //     accepts a fresh proposal below a claim; a locked one first executes its
 //     lock once (verifyLockedProposalExecution).
 //  6. Proposals and certificate bodies carrying committed seals are rejected.
@@ -139,15 +140,21 @@ func (m *machine) buildPreparedCertificate() *bft.PreparedCertificate {
 	}
 }
 
-// adoptPreparedCertificate moves the lock to a strictly newer, independently
-// verified certificate. Keeping the comparison with the mutation prevents any
-// caller from downgrading a newer local lock.
+// adoptPreparedCertificate moves the lock to an independently verified
+// certificate. A valid local lock is replaced only by a strictly newer one;
+// the comparison is made here so that no caller can downgrade the lock.
+//
+// A lock whose block has been recorded bad is not valid (isHashLocked is
+// false) and sendRoundChange claims nothing for it, but an import can record
+// the block bad and leave the certificate in place. A certificate of an equal
+// or lower round is then adopted too. istanbul compares rounds only; the
+// extra term is a liveness rule and never gives up a valid lock.
 func (m *machine) adoptPreparedCertificate(cert *bft.PreparedCertificate) {
 	if cert == nil || cert.View == nil || cert.View.Round == nil || cert.Proposal == nil {
 		return
 	}
 	if own := m.preparedCertificate; own != nil && own.View != nil && own.View.Round != nil &&
-		cert.View.Round.Cmp(own.View.Round) <= 0 {
+		cert.View.Round.Cmp(own.View.Round) <= 0 && m.isHashLocked() {
 		return
 	}
 	m.lockedHash = cert.Proposal.Hash()
