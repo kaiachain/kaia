@@ -103,6 +103,10 @@ type testBlockChain struct {
 	// stateReads counts StateAt calls, one per reset that reads the head state.
 	stateReads atomic.Int64
 
+	// stateByRoot, when set, holds the states of blocks by state root; StateAt
+	// returns a copy. Any other root gets statedb.
+	stateByRoot *sync.Map
+
 	failedStateRoot  common.Hash
 	stateReadFailed  chan struct{}
 	txLookupBlockNum uint64
@@ -135,6 +139,11 @@ func (bc *testBlockChain) StateAt(root common.Hash) (*state.StateDB, error) {
 	if bc.stateReadFailed != nil && root == bc.failedStateRoot {
 		bc.stateReadFailed <- struct{}{}
 		return nil, errors.New("state unavailable")
+	}
+	if bc.stateByRoot != nil {
+		if statedb, ok := bc.stateByRoot.Load(root); ok {
+			return statedb.(*state.StateDB).Copy(), nil
+		}
 	}
 	return bc.statedb, nil
 }
@@ -5213,4 +5222,169 @@ func TestResetGivesUpWhenOldBranchCannotBeWalked(t *testing.T) {
 	if pending, _ := pool.Stats(); pending != 1 {
 		t.Fatalf("pending = %d, want 1", pending)
 	}
+}
+
+// preCommitFixture is a pool with one pending transaction, and a block that
+// includes it together with the state after it. The chain of the fixture
+// stores only the blocks a test adds, like a chain whose block write failed.
+type preCommitFixture struct {
+	pool   *TxPool
+	bc     *testBlockChain
+	tx     *types.Transaction
+	parent *types.Block
+	block  *types.Block   // child of parent that includes tx; not stored
+	mined  *state.StateDB // state after block
+}
+
+func newPreCommitFixture(t *testing.T) *preCommitFixture {
+	t.Helper()
+	pool, key := setupTxPool()
+	t.Cleanup(pool.Stop)
+
+	f := &preCommitFixture{pool: pool, bc: pool.chain.(*testBlockChain), tx: transaction(0, 100000, key)}
+	sender, err := deriveSender(f.tx)
+	require.NoError(t, err)
+	if err := pool.AddRemote(f.tx); err != nil {
+		t.Fatalf("add tx: %v", err)
+	}
+	f.parent = f.bc.CurrentBlock()
+	f.bc.blocks = new(sync.Map)
+	f.bc.blocks.Store(f.parent.Hash(), f.parent)
+	f.block = types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash()}, []*types.Transaction{f.tx}, nil)
+	f.mined = f.bc.statedb.Copy()
+	f.mined.SetNonce(sender, 1)
+	return f
+}
+
+// announce sends the pre-commit snapshot of the fixture block and waits until
+// the pool has reset to it, which removes the transaction from the pool.
+func (f *preCommitFixture) announce(t *testing.T) {
+	t.Helper()
+	f.bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: f.block, State: f.mined.Copy()})
+	waitPoolHead(t, f.pool, 1)
+	if pending, queued := f.pool.Stats(); pending != 0 || queued != 0 {
+		t.Fatalf("pool not drained by the snapshot: pending=%d queued=%d", pending, queued)
+	}
+}
+
+// waitTxInPool waits until the transaction of the fixture is in the pool.
+func (f *preCommitFixture) waitTxInPool(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for f.pool.Get(f.tx.Hash()) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the transaction of the unwritten block did not return to the pool")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// keptBlock returns the block the pool keeps from its last pre-commit reset.
+func (f *preCommitFixture) keptBlock() *types.Block {
+	f.pool.mu.RLock()
+	defer f.pool.mu.RUnlock()
+	return f.pool.preCommitHead
+}
+
+// TestChainPreCommitUnwrittenBlock: the pool has reset to the snapshot of a
+// block, and that block is then not written. Nothing tells the pool. The next
+// head event is for another block; the pool must move onto it and offer the
+// transactions of the unwritten block again, unless the new chain has them.
+func TestChainPreCommitUnwrittenBlock(t *testing.T) {
+	t.Run("a sibling becomes the head", func(t *testing.T) {
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+		require.NotNil(t, f.keptBlock())
+
+		sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Extra: []byte{1}}, nil, nil)
+		f.bc.blocks.Store(sibling.Hash(), sibling)
+		f.bc.head.Store(sibling)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: sibling})
+		f.waitTxInPool(t)
+		require.Equal(t, uint64(1), f.pool.CurrentBlockNumber())
+		require.Nil(t, f.keptBlock(), "the kept block is dropped when the pool leaves it")
+	})
+	t.Run("a sibling with the same transaction becomes the head", func(t *testing.T) {
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+
+		f.bc.stateByRoot = new(sync.Map)
+		root := common.HexToHash("0x51b")
+		f.bc.stateByRoot.Store(root, f.mined)
+		sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Root: root, Extra: []byte{1}}, []*types.Transaction{f.tx}, nil)
+		f.bc.blocks.Store(sibling.Hash(), sibling)
+		f.bc.head.Store(sibling)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: sibling})
+
+		// The snapshot of a child of the sibling applies only once the pool
+		// is on the sibling.
+		child := types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: sibling.Hash()}, nil, nil)
+		for f.pool.CurrentBlockNumber() != 2 {
+			f.bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: child, State: f.mined.Copy()})
+			time.Sleep(time.Millisecond)
+		}
+		require.Nil(t, f.pool.Get(f.tx.Hash()), "the transaction is in the new chain and must not return")
+	})
+	t.Run("the head event of a descendant of a sibling comes first", func(t *testing.T) {
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+
+		sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Extra: []byte{1}}, nil, nil)
+		child := types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: sibling.Hash()}, nil, nil)
+		f.bc.blocks.Store(sibling.Hash(), sibling)
+		f.bc.blocks.Store(child.Hash(), child)
+		f.bc.head.Store(child)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: child})
+		waitPoolHead(t, f.pool, 2)
+		f.waitTxInPool(t)
+	})
+	t.Run("the old branch cannot be walked", func(t *testing.T) {
+		// Rewind, then a batch import: the parent of the unwritten block is
+		// gone as well. As for any reset whose old branch cannot be walked,
+		// the pool keeps its content until a head event that it can walk
+		// from (see TestResetGivesUpWhenOldBranchCannotBeWalked).
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+
+		f.bc.blocks.Delete(f.parent.Hash())
+		tip := types.NewBlock(&types.Header{Number: big.NewInt(3), ParentHash: common.HexToHash("0xdead")}, nil, nil)
+		f.bc.blocks.Store(tip.Hash(), tip)
+		f.bc.head.Store(tip)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: tip})
+		waitHeadEventsHandled(t, f.pool)
+		require.Equal(t, uint64(1), f.pool.CurrentBlockNumber())
+
+		next := types.NewBlock(&types.Header{Number: big.NewInt(4), ParentHash: tip.Hash()}, nil, nil)
+		f.bc.blocks.Store(next.Hash(), next)
+		f.bc.head.Store(next)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: next})
+		waitPoolHead(t, f.pool, 4)
+		require.Nil(t, f.keptBlock())
+	})
+}
+
+// TestChainPreCommitConfirmed: the block of the snapshot is written and its
+// head event arrives. The pool stays on it and stops keeping the block.
+func TestChainPreCommitConfirmed(t *testing.T) {
+	t.Parallel()
+	f := newPreCommitFixture(t)
+	f.announce(t)
+	require.NotNil(t, f.keptBlock())
+
+	f.bc.blocks.Store(f.block.Hash(), f.block)
+	f.bc.head.Store(f.block)
+	f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: f.block})
+	deadline := time.Now().Add(5 * time.Second)
+	for f.keptBlock() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the pool still keeps the block after its head event")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	require.Equal(t, uint64(1), f.pool.CurrentBlockNumber())
+	require.Nil(t, f.pool.Get(f.tx.Hash()))
 }

@@ -245,9 +245,9 @@ type TxPool struct {
 	currentBlockNumber uint64         // Current block number
 	currentState       *state.StateDB // Current state in the blockchain head
 	// preCommitHead is the block the pool was last reset to from a pre-commit
-	// snapshot. It is set by that reset and cleared when the head event of
-	// the block confirms it or when the pool is reset to another block.
-	// Protected by mu.
+	// snapshot. The chain may never store that block (its write can fail), so
+	// the pool keeps it until the head event of the block confirms the write
+	// or the pool is reset to another block. Protected by mu.
 	preCommitHead *types.Block
 	pendingNonce  map[common.Address]uint64 // Pending nonce tracking virtual nonces
 
@@ -399,7 +399,9 @@ func (pool *TxPool) loop(head *types.Block) {
 			if pool.currentBlockNumber == ev.Block.NumberU64() {
 				head = ev.Block
 				// Remember the block: its head event is the only one that
-				// does not need a reset of its own.
+				// does not need a reset of its own. Until the block is
+				// written the chain cannot return it either, so a reset away
+				// from it finds its transactions in this copy (see reset).
 				pool.preCommitHead = ev.Block
 			}
 			pool.mu.Unlock()
@@ -417,6 +419,8 @@ func (pool *TxPool) loop(head *types.Block) {
 				// need not be that block's (start-up, a reset that gave up),
 				// and only a reset brings it there.
 				if pre := pool.preCommitHead; pre != nil && pre.Hash() == ev.Block.Hash() {
+					// The block is written now, so the chain can return it
+					// and the pool does not have to keep it any longer.
 					pool.preCommitHead = nil
 					head = ev.Block
 					pool.mu.Unlock()
@@ -545,6 +549,14 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 				rem = pool.chain.GetBlock(oldHead.Hash(), oldHead.Number.Uint64())
 				add = pool.chain.GetBlock(newHead.Hash(), newHead.Number.Uint64())
 			)
+			if rem == nil && pool.preCommitHead != nil && pool.preCommitHead.Hash() == oldHead.Hash() {
+				// The pool was reset to oldHead from its pre-commit snapshot
+				// and the block was then not written, so the chain does not
+				// have it. Its transactions left the pool at that reset. Walk
+				// from the kept block, so that they are offered to the pool
+				// again unless the new chain includes them.
+				rem = pool.preCommitHead
+			}
 			if rem == nil {
 				// This can happen if a setHead function is performed.
 				// In this case we can simply discard the old head from the chain, and replace with newhead.
