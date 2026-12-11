@@ -388,11 +388,37 @@ func (pool *TxPool) loop(head *types.Block) {
 		// Handle ChainPreCommitEvent: reset early to the upcoming head. Only
 		// direct children of the pool head qualify; anything else (reorg,
 		// sync backlog) is left to the ChainHeadEvent path below.
+		//
+		// The event is sent before the block is written, and the write can
+		// fail without the pool being told. The limits, local to this node:
+		//  1. The pool stays on the state of the unwritten block until the
+		//     next head event that passes the current-root check below and
+		//     whose state can be read. That event moves it to the block the
+		//     chain has and offers the transactions of the unwritten block
+		//     to the pool again (see preCommitHead in reset).
+		//  2. Transactions that the early reset dropped without their being
+		//     in the block are not restored, for example one that competed
+		//     with a transaction of the block for the same sender and nonce.
+		//  3. A transaction that arrives in that window is checked against
+		//     the state of the unwritten block, so a valid one can be
+		//     refused. If it is a blob transaction and the block written
+		//     instead includes it, its sidecar is not stored from this pool
+		//     and the node reports it missing.
 		case ev := <-pool.chainPreCommitCh:
 			if ev.Block == nil || ev.State == nil || ev.Block.ParentHash() != head.Hash() {
 				continue
 			}
 			pool.mu.Lock()
+			// The head event stores sidecars by looking them up in this pool,
+			// so it must run before a reset can evict their transactions.
+			// Skip the early reset if the block contains a blob transaction
+			// or the pool holds one, pending or queued. pool.mu is held
+			// across the check and the reset so a blob transaction cannot
+			// enter between them.
+			if hasBlobTx(ev.Block) || pool.all.BlobCount() > 0 {
+				pool.mu.Unlock()
+				continue
+			}
 			pool.reset(head.Header(), ev.Block.Header(), ev.State)
 			// Advance head only if the reset took effect, so a failed reset
 			// is retried via the ChainHeadEvent path instead of deduped away.
@@ -499,8 +525,22 @@ func (pool *TxPool) loop(head *types.Block) {
 	}
 }
 
+// hasBlobTx reports whether the block contains a blob transaction.
+func hasBlobTx(block *types.Block) bool {
+	for _, tx := range block.Transactions() {
+		if tx.Type() == types.TxTypeEthereumBlob {
+			return true
+		}
+	}
+	return false
+}
+
 // lockedReset is a wrapper around reset to allow calling it in a thread safe
-// manner. This method is only ever used in the tester!
+// manner. Besides the tests it is called by the chain itself on nodes that
+// follow another node's database: the Redis block subscription and the RocksDB
+// secondary update loop (BlockChain.BlockSubscriptionLoop and
+// BlockChain.CurrentBlockUpdateLoop). Those calls do not go through the pool's
+// event loop.
 func (pool *TxPool) lockedReset(oldHead, newHead *types.Header) {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
@@ -2304,6 +2344,7 @@ func (as *accountSet) add(addr common.Address) {
 // TxPool.mu mutex.
 type txLookup struct {
 	slots int
+	blobs int // number of blob transactions in txs
 	lock  sync.RWMutex
 	txs   map[common.Hash]*types.Transaction
 
@@ -2363,6 +2404,9 @@ func (t *txLookup) Add(tx *types.Transaction) {
 	t.slots += numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
 
+	if _, known := t.txs[tx.Hash()]; !known && tx.Type() == types.TxTypeEthereumBlob {
+		t.blobs++
+	}
 	t.txs[tx.Hash()] = tx
 	t.addAuthorities(tx)
 }
@@ -2382,7 +2426,19 @@ func (t *txLookup) Remove(hash common.Hash) {
 	t.slots -= numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
 
+	if tx.Type() == types.TxTypeEthereumBlob {
+		t.blobs--
+	}
 	delete(t.txs, hash)
+}
+
+// BlobCount returns the number of blob transactions in the lookup. Add and
+// Remove are the only places that change txs, and they keep the count.
+func (t *txLookup) BlobCount() int {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+
+	return t.blobs
 }
 
 // addAuthorities tracks the supplied tx in relation to each authority it
