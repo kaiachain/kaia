@@ -25,7 +25,7 @@ import (
 
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 // TODO-Kaia: move these variables into TxPool when BlockChain struct contains a TxPool interface

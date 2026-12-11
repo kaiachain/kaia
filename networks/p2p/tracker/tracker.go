@@ -29,8 +29,8 @@ import (
 	"time"
 
 	"github.com/kaiachain/kaia/log"
+	"github.com/kaiachain/kaia/metrics"
 	metricutils "github.com/kaiachain/kaia/metrics/utils"
-	"github.com/rcrowley/go-metrics"
 )
 
 var logger = log.NewModuleLogger(log.SnapshotSync)

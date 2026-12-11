@@ -1,6 +1,6 @@
 package chaindatafetcher
 
-import "github.com/rcrowley/go-metrics"
+import "github.com/kaiachain/kaia/metrics"
 
 var (
 	checkpointGauge = metrics.NewRegisteredGauge("chaindatafetcher/checkpoint/gauge", nil)

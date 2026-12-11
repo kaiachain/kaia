@@ -38,7 +38,7 @@ import (
 	"github.com/kaiachain/kaia/kaiax/gov"
 	"github.com/kaiachain/kaia/kaiax/valset"
 	"github.com/kaiachain/kaia/log"
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 var logger = log.NewModuleLogger(log.ConsensusIstanbulCore)
@@ -176,18 +176,18 @@ type core struct {
 
 	consensusTimestamp time.Time
 	// the meter to record the round change rate
-	roundMeter metrics.Meter
+	roundMeter *metrics.Meter
 	// the gauge to record the current round
-	currentRoundGauge metrics.Gauge
+	currentRoundGauge *metrics.Gauge
 	// the meter to record the sequence update rate
-	sequenceMeter metrics.Meter
+	sequenceMeter *metrics.Meter
 	// the gauge to record consensus duration (from accepting a preprepare to final committed stage)
-	consensusTimeGauge metrics.Gauge
+	consensusTimeGauge *metrics.Gauge
 	// the gauge to record hashLock status (1 if hash-locked. 0 otherwise)
-	hashLockGauge metrics.Gauge
+	hashLockGauge *metrics.Gauge
 
-	councilSizeGauge   metrics.Gauge
-	committeeSizeGauge metrics.Gauge
+	councilSizeGauge   *metrics.Gauge
+	committeeSizeGauge *metrics.Gauge
 }
 
 func (c *core) RegisterKaiaxModules(mValset valset.ValsetModule, mGov gov.GovModule) {
