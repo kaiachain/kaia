@@ -1173,7 +1173,7 @@ func toPriority(msgCode uint64, view *bft.View) int64 {
 // Round change set
 // ---------------------------------------------------------------------------
 
-func (m *machine) addRoundChange(round *big.Int, msg *bft.Message) (int, error) {
+func (m *machine) addRoundChange(round *big.Int, msg *wireMessage) (int, error) {
 	m.roundChangesMu.Lock()
 	defer m.roundChangesMu.Unlock()
 	r := round.Uint64()
