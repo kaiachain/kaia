@@ -86,6 +86,7 @@ func TestConsensusEngineGenerationBudget(t *testing.T) {
 		engine string
 		budget time.Duration
 	}{
+		{"default", nil, "kaiabft", 400 * time.Millisecond},
 		{"istanbul", []string{"--consensus.engine", "istanbul"}, "istanbul", 250 * time.Millisecond},
 		{"kaiabft", []string{"--consensus.engine", "kaiabft"}, "kaiabft", 400 * time.Millisecond},
 		{"override", []string{"--consensus.engine", "kaiabft", "--block-generation-time-limit", "300ms"}, "kaiabft", 300 * time.Millisecond},
