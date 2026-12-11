@@ -430,8 +430,13 @@ func (pool *TxPool) loop(head *types.Block) {
 						"currNum", currBlock.NumberU64(), "currHash", currBlock.Hash().String())
 					continue
 				}
-				pool.reset(head.Header(), ev.Block.Header(), nil)
-				head = ev.Block
+				// If the state of the new head cannot be read, keep the old
+				// head. The block is then not treated as done: its pre-commit
+				// snapshot, which can arrive after this event, still applies,
+				// and a later reset starts from the block the pool is on.
+				if pool.reset(head.Header(), ev.Block.Header(), nil) {
+					head = ev.Block
+				}
 				pool.mu.Unlock()
 			}
 		// Be unsubscribed due to system stopped
@@ -502,7 +507,15 @@ func (pool *TxPool) lockedReset(oldHead, newHead *types.Header) {
 // reset retrieves the current state of the blockchain and ensures the content
 // of the transaction pool is valid with regard to the chain state. A non-nil
 // newState is used as the head state instead of StateAt (pre-commit path).
-func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateDB) {
+//
+// The result tells the event loop whether to move on to newHead. It is false
+// only when the state of newHead could not be read; the loop then keeps its
+// old head, so that the pre-commit snapshot of the same block still applies
+// and the next reset starts from the block the pool is on. In every other
+// case it is true, even when the reset gave up early because the old branch
+// could not be walked: the pool state is then left as it is and the loop
+// moves on.
+func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateDB) bool {
 	pool.txMu.Lock()
 	var drops []common.Hash
 	for _, module := range pool.modules {
@@ -540,7 +553,7 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 				if newNum >= oldNum {
 					logger.Error("Transaction pool reset with missing oldhead",
 						"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
-					return
+					return true
 				} else {
 					// When setHead is performed, then oldHead becomes bigger than newHead, since newHead becomes rewinded blockNumber.
 					// If that is the case, we don't have the lost transactions anymore, and
@@ -553,26 +566,26 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						logger.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return true
 					}
 				}
 				for add.NumberU64() > rem.NumberU64() {
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						logger.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return true
 					}
 				}
 				for rem.Hash() != add.Hash() {
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						logger.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return true
 					}
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						logger.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return true
 					}
 				}
 				reinject = types.TxDifference(discarded, included)
@@ -590,7 +603,7 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 		stateDB, err = pool.chain.StateAt(newHead.Root)
 		if err != nil {
 			logger.Error("Failed to reset txpool state", "err", err)
-			return
+			return false
 		}
 	}
 	pool.currentState = stateDB
@@ -665,6 +678,7 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 			module.PostReset(oldHead, newHead, queue, pending)
 		}
 	}()
+	return true
 }
 
 // Stop terminates the transaction pool.

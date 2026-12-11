@@ -103,6 +103,8 @@ type testBlockChain struct {
 	// stateReads counts StateAt calls, one per reset that reads the head state.
 	stateReads atomic.Int64
 
+	failedStateRoot  common.Hash
+	stateReadFailed  chan struct{}
 	txLookupBlockNum uint64
 	txLookupIndex    uint64
 }
@@ -128,8 +130,12 @@ func (bc *testBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block
 	return bc.CurrentBlock()
 }
 
-func (bc *testBlockChain) StateAt(common.Hash) (*state.StateDB, error) {
+func (bc *testBlockChain) StateAt(root common.Hash) (*state.StateDB, error) {
 	bc.stateReads.Add(1)
+	if bc.stateReadFailed != nil && root == bc.failedStateRoot {
+		bc.stateReadFailed <- struct{}{}
+		return nil, errors.New("state unavailable")
+	}
 	return bc.statedb, nil
 }
 
@@ -5140,5 +5146,71 @@ func TestHeadEventConfirmsPreCommitReset(t *testing.T) {
 	waitPoolHead(t, pool, 2)
 	if got := bc.stateReads.Load() - reads; got != 1 {
 		t.Fatalf("head state read %d times, want 1: only the child's head event resets the pool", got)
+	}
+}
+
+// TestChainPreCommitResetAfterFailedHeadReset covers the order in which the
+// ChainHeadEvent of a block is handled before its ChainPreCommitEvent, and the
+// state of the block cannot be read at that moment. The failed reset must not
+// count as done: the snapshot that arrives afterwards still has to apply.
+func TestChainPreCommitResetAfterFailedHeadReset(t *testing.T) {
+	t.Parallel()
+
+	pool, key := setupTxPool()
+	defer pool.Stop()
+
+	from, _ := deriveSender(transaction(0, 100000, key))
+	if err := pool.AddRemote(transaction(0, 100000, key)); err != nil {
+		t.Fatalf("add tx: %v", err)
+	}
+
+	bc := pool.chain.(*testBlockChain)
+	minedState := bc.statedb.Copy()
+	minedState.SetNonce(from, 1)
+	parent := bc.CurrentBlock()
+
+	bc.failedStateRoot = common.HexToHash("0x123")
+	bc.stateReadFailed = make(chan struct{}, 1)
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash(), Root: bc.failedStateRoot}, nil, nil)
+	bc.head.Store(block)
+
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: block})
+	select {
+	case <-bc.stateReadFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pool did not attempt the head reset")
+	}
+	if got := pool.CurrentBlockNumber(); got != 0 {
+		t.Fatalf("pool head is %d after a failed reset, want 0", got)
+	}
+
+	bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: minedState})
+	waitPoolHead(t, pool, 1)
+	if pending, queued := pool.Stats(); pending != 0 || queued != 0 {
+		t.Fatalf("pool not drained by the snapshot: pending=%d queued=%d", pending, queued)
+	}
+}
+
+// TestResetGivesUpWhenOldBranchCannotBeWalked: when the pool cannot walk from
+// its old head to the new one, reset gives up and leaves the pool as it is.
+// The pool keeps the old state, height and content until a later head event
+// that it can walk from. This also decides whether a blob transaction the
+// pool holds survives such an event (see the sidecar tests).
+func TestResetGivesUpWhenOldBranchCannotBeWalked(t *testing.T) {
+	pool, key := setupTxPool()
+	defer pool.Stop()
+	if err := pool.AddRemote(transaction(0, 100000, key)); err != nil {
+		t.Fatalf("add tx: %v", err)
+	}
+	bc, tip := rewindUnderPool(t, pool)
+
+	// The next head event starts from the tip, which the chain has.
+	next := types.NewBlock(&types.Header{Number: big.NewInt(3), ParentHash: tip.Hash()}, nil, nil)
+	bc.blocks.Store(next.Hash(), next)
+	bc.head.Store(next)
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: next})
+	waitPoolHead(t, pool, 3)
+	if pending, _ := pool.Stats(); pending != 1 {
+		t.Fatalf("pending = %d, want 1", pending)
 	}
 }
