@@ -36,6 +36,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,7 +89,19 @@ type testBlockChain struct {
 	gasLimit           uint64
 	chainHeadFeed      *event.Feed
 	chainPreCommitFeed event.Feed
+	head               atomic.Pointer[types.Block]
 	txMap              map[common.Hash]*types.Transaction
+
+	// blocks, when set, is what GetBlock knows; a block missing from it is a
+	// block the chain did not store. A sync.Map, because the pool loop reads
+	// it while a test adds blocks.
+	blocks *sync.Map
+
+	// onSubscribeHead, when set, runs when the pool subscribes to head events:
+	// after NewTxPool has reset the pool, before its event loop starts.
+	onSubscribeHead func()
+	// stateReads counts StateAt calls, one per reset that reads the head state.
+	stateReads atomic.Int64
 
 	txLookupBlockNum uint64
 	txLookupIndex    uint64
@@ -98,14 +112,24 @@ func (pool *TxPool) SetBaseFee(baseFee *big.Int) {
 }
 
 func (bc *testBlockChain) CurrentBlock() *types.Block {
+	if head := bc.head.Load(); head != nil {
+		return head
+	}
 	return types.NewBlock(&types.Header{Number: big.NewInt(0)}, nil, nil)
 }
 
 func (bc *testBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if bc.blocks != nil {
+		if block, ok := bc.blocks.Load(hash); ok {
+			return block.(*types.Block)
+		}
+		return nil
+	}
 	return bc.CurrentBlock()
 }
 
 func (bc *testBlockChain) StateAt(common.Hash) (*state.StateDB, error) {
+	bc.stateReads.Add(1)
 	return bc.statedb, nil
 }
 
@@ -128,6 +152,9 @@ func (bc *testBlockChain) addTransaction(tx *types.Transaction) {
 }
 
 func (bc *testBlockChain) SubscribeChainHeadEvent(ch chan<- ChainHeadEvent) event.Subscription {
+	if bc.onSubscribeHead != nil {
+		bc.onSubscribeHead()
+	}
 	return bc.chainHeadFeed.Subscribe(ch)
 }
 
@@ -4966,5 +4993,152 @@ func TestChainPreCommitReset(t *testing.T) {
 	}
 	if pending, queued := pool.Stats(); pending != 0 || queued != 0 {
 		t.Fatalf("pool not drained after pre-commit reset: pending=%d queued=%d", pending, queued)
+	}
+}
+
+// waitPoolHead waits until the pool has reset to the given block number.
+func waitPoolHead(t *testing.T, pool *TxPool, number uint64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for pool.CurrentBlockNumber() != number {
+		if time.Now().After(deadline) {
+			t.Fatalf("pool head is %d, want %d", pool.CurrentBlockNumber(), number)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestHeadEventAfterStartupWindow: the chain head moves after NewTxPool has
+// reset the pool and before the event loop runs. The head event of the new
+// block must reset the pool to it; the loop must not take the block as done
+// because the chain already reports it as the head.
+func TestHeadEventAfterStartupWindow(t *testing.T) {
+	t.Parallel()
+
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+	bc := &testBlockChain{statedb: statedb, gasLimit: 10000000, chainHeadFeed: new(event.Feed)}
+	genesis := bc.CurrentBlock()
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: genesis.Hash()}, nil, nil)
+	bc.onSubscribeHead = func() { bc.head.Store(block) }
+
+	pool := NewTxPool(testTxPoolConfig, params.TestChainConfig, bc, &dummyGovModule{chainConfig: params.TestChainConfig})
+	defer pool.Stop()
+	if got := pool.CurrentBlockNumber(); got != 0 {
+		t.Fatalf("pool head is %d after NewTxPool, want 0", got)
+	}
+
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: block})
+	waitPoolHead(t, pool, 1)
+}
+
+// waitHeadEventsHandled returns when the event loop has handled every head
+// event sent so far. The loop takes head events in order and ignores one
+// without a block, so once that one has left the channel the loop has finished
+// with every event before it.
+func waitHeadEventsHandled(t *testing.T, pool *TxPool) {
+	t.Helper()
+	pool.chain.(*testBlockChain).chainHeadFeed.Send(ChainHeadEvent{})
+	waitEventsTaken(t, func() int { return len(pool.chainHeadCh) })
+}
+
+// waitPreCommitEventsHandled is waitHeadEventsHandled for pre-commit events.
+func waitPreCommitEventsHandled(t *testing.T, pool *TxPool) {
+	t.Helper()
+	pool.chain.(*testBlockChain).chainPreCommitFeed.Send(ChainPreCommitEvent{})
+	waitEventsTaken(t, func() int { return len(pool.chainPreCommitCh) })
+}
+
+func waitEventsTaken(t *testing.T, queued func() int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for queued() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the event loop left %d events in its channel", queued())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// rewindUnderPool moves the pool to block 1, removes that block from the chain
+// (a rewind) and stores blocks 1' and 2' with one head event for the tip (a
+// batch import). The reset of that event cannot walk from block 1: it gives up
+// without reading the head state and leaves the pool on height 1.
+func rewindUnderPool(t *testing.T, pool *TxPool) (bc *testBlockChain, tip *types.Block) {
+	t.Helper()
+	bc = pool.chain.(*testBlockChain)
+	parent := bc.CurrentBlock()
+	bc.blocks = new(sync.Map)
+	bc.blocks.Store(parent.Hash(), parent)
+	old := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash()}, nil, nil)
+	bc.blocks.Store(old.Hash(), old)
+	bc.head.Store(old)
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: old})
+	waitPoolHead(t, pool, 1)
+
+	bc.blocks.Delete(old.Hash())
+	sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash(), Extra: []byte{7}}, nil, nil)
+	tip = types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: sibling.Hash()}, nil, nil)
+	bc.blocks.Store(sibling.Hash(), sibling)
+	bc.blocks.Store(tip.Hash(), tip)
+	bc.head.Store(tip)
+	reads := bc.stateReads.Load()
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: tip})
+	waitHeadEventsHandled(t, pool)
+	if got := pool.CurrentBlockNumber(); got != 1 {
+		t.Fatalf("pool head is %d after the tip's head event, want 1: the reset is expected to give up", got)
+	}
+	if got := bc.stateReads.Load(); got != reads {
+		t.Fatalf("the reset that gave up read the head state %d times, want 0", got-reads)
+	}
+	return bc, tip
+}
+
+// TestRepeatedHeadEventAfterUnwalkableReset: a reset that cannot walk from the
+// old head gives up and leaves the pool as it is, and the loop moves on to the
+// new head. A second head event for that same block is then not a duplicate:
+// it resets the pool, and this time the walk starts from a block the chain has.
+func TestRepeatedHeadEventAfterUnwalkableReset(t *testing.T) {
+	t.Parallel()
+
+	pool, _ := setupTxPool()
+	defer pool.Stop()
+	bc, tip := rewindUnderPool(t, pool)
+
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: tip})
+	waitPoolHead(t, pool, 2)
+}
+
+// TestHeadEventConfirmsPreCommitReset: the head event of the block the pool
+// was reset to from its pre-commit snapshot does not reset the pool again.
+func TestHeadEventConfirmsPreCommitReset(t *testing.T) {
+	t.Parallel()
+
+	pool, _ := setupTxPool()
+	defer pool.Stop()
+
+	bc := pool.chain.(*testBlockChain)
+	parent := bc.CurrentBlock()
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash()}, nil, nil)
+	child := types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: block.Hash()}, nil, nil)
+
+	reads := bc.stateReads.Load()
+	bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: bc.statedb.Copy()})
+	waitPoolHead(t, pool, 1)
+	pool.mu.RLock()
+	kept := pool.preCommitHead
+	pool.mu.RUnlock()
+	if kept == nil || kept.Hash() != block.Hash() {
+		t.Fatalf("the pool does not remember the block of its pre-commit reset")
+	}
+
+	// The head events are handled in order, so once the pool is on the child
+	// the head event of the block has been handled.
+	bc.head.Store(block)
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: block})
+	bc.head.Store(child)
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: child})
+	waitPoolHead(t, pool, 2)
+	if got := bc.stateReads.Load() - reads; got != 1 {
+		t.Fatalf("head state read %d times, want 1: only the child's head event resets the pool", got)
 	}
 }
