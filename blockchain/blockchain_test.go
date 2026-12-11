@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/golang/mock/gomock"
 	"github.com/holiman/uint256"
 	"github.com/kaiachain/kaia/accounts/abi"
 	"github.com/kaiachain/kaia/blockchain/state"
@@ -48,6 +49,7 @@ import (
 	"github.com/kaiachain/kaia/consensus/faker"
 	"github.com/kaiachain/kaia/consensus/istanbul"
 	"github.com/kaiachain/kaia/crypto"
+	mock_valset "github.com/kaiachain/kaia/kaiax/valset/mock"
 	"github.com/kaiachain/kaia/log"
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/storage/database"
@@ -162,6 +164,49 @@ func TestValidateProposalExecution(t *testing.T) {
 
 	_, err = blockchain.InsertChain(types.Blocks{good})
 	require.NoError(t, err)
+}
+
+// A block whose InitializeState fails is not a bad block: the failure is local
+// and can pass. The proposal check and the import must both report it without
+// recording the block, and both must succeed later. A speculative execution
+// that failed the same way must not stand in for the import either: the import
+// executes the block itself and takes no cache hit.
+func TestInitializationFailureAllowsProposalAndImportRetry(t *testing.T) {
+	db, chain, err := newCanonical(faker.NewFaker(), 0, true)
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	parent := chain.CurrentBlock()
+	block := MakeBlockChain(parent, 1, faker.NewFaker(), db, 10)[0]
+	module := mock_valset.NewMockValsetModule(gomock.NewController(t))
+	chain.Processor().RegisterBlockStateModule(module)
+	unavailable := errors.New("transition data unavailable")
+
+	module.EXPECT().InitializeState(gomock.Any(), gomock.Any()).Return(unavailable)
+	err = chain.ValidateProposalExecution(block)
+	require.ErrorIs(t, err, ErrInitializeState)
+	require.ErrorIs(t, err, unavailable)
+	require.False(t, chain.HasBadBlock(block.Hash()))
+
+	// A failed speculative execution must fall back to processing the block on import.
+	chain.SpeculativeCache().Reserve(block.Hash()).Complete(nil, err)
+	module.EXPECT().InitializeState(gomock.Any(), gomock.Any()).Return(unavailable)
+	_, err = chain.InsertChain(types.Blocks{block})
+	require.ErrorIs(t, err, ErrInitializeState)
+	require.ErrorIs(t, err, unavailable)
+	require.False(t, chain.HasBadBlock(block.Hash()))
+	require.Equal(t, parent.Hash(), chain.CurrentBlock().Hash())
+
+	module.EXPECT().InitializeState(gomock.Any(), gomock.Any())
+	module.EXPECT().FinalizeState(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+	require.NoError(t, chain.ValidateProposalExecution(block))
+
+	module.EXPECT().InitializeState(gomock.Any(), gomock.Any())
+	module.EXPECT().FinalizeState(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+	_, err = chain.InsertChain(types.Blocks{block})
+	require.NoError(t, err)
+	require.Equal(t, block.Hash(), chain.CurrentBlock().Hash())
+	require.Zero(t, chain.SpeculativeCache().Hits())
 }
 
 // TestValidateProposalExecutionReadFaultNotRecorded checks that an execution
