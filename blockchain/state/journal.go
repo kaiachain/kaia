@@ -144,6 +144,8 @@ type (
 		prevDirty bool
 	}
 	// Changes to the access list
+	accessListPrepareChange struct{}
+
 	accessListAddAccountChange struct {
 		address *common.Address
 	}
@@ -274,6 +276,17 @@ func (ch addPreimageChange) revert(s *StateDB) {
 }
 
 func (ch addPreimageChange) dirtied() *common.Address {
+	return nil
+}
+
+func (accessListPrepareChange) revert(s *StateDB) {
+	// Prepare discards the previous transaction's list. Match the behavior
+	// of undoing each initial addition to the new list.
+	clear(s.accessList.addresses)
+	s.accessList.slots = nil
+}
+
+func (accessListPrepareChange) dirtied() *common.Address {
 	return nil
 }
 

@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/kaiachain/kaia/blockchain/state"
+	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/kerrors"
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/storage/database"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Block data
@@ -197,4 +199,53 @@ func TestPrecompileComputationCostLimit(t *testing.T) {
 		assert.Equal(t, uint64(overBudgetRounds), usedGas)
 		assert.Greater(t, computationCost, uint64(params.OpcodeComputationCostLimitCancun))
 	})
+}
+
+func TestCallRevertPreservesPreparedAccessList(t *testing.T) {
+	statedb, err := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+	require.NoError(t, err)
+	config := params.TestKaiaConfig("cancun")
+	blockNumber := big.NewInt(1)
+	rules := config.Rules(blockNumber)
+
+	sender := common.HexToAddress("0x1001")
+	feePayer := common.HexToAddress("0x1002")
+	coinbase := common.HexToAddress("0x1003")
+	target := common.HexToAddress("0x1004")
+	preparedSlot := common.HexToHash("0x01")
+	frameSlot := common.HexToHash("0x02")
+
+	statedb.CreateSmartContractAccount(target, params.CodeFormatEVM, rules)
+	require.NoError(t, statedb.SetCode(target, []byte{
+		byte(PUSH1), 2, byte(SLOAD), byte(POP),
+		byte(PUSH1), 0, byte(PUSH1), 0, byte(REVERT),
+	}))
+	statedb.Finalise(true, false)
+
+	precompiles := ActivePrecompiles(rules)
+	statedb.Prepare(rules, sender, feePayer, coinbase, &target, precompiles,
+		types.AccessList{{Address: target, StorageKeys: []common.Hash{preparedSlot}}})
+
+	blockCtx := BlockContext{
+		CanTransfer: func(StateDB, common.Address, *big.Int) bool { return true },
+		Transfer:    func(StateDB, common.Address, common.Address, *big.Int) {},
+		BlockNumber: blockNumber,
+	}
+	evm := NewEVM(blockCtx, TxContext{}, statedb, config, &Config{})
+	_, _, err = evm.Call(AccountRef(sender), target, nil, 100_000, new(big.Int))
+	require.ErrorIs(t, err, ErrExecutionReverted)
+
+	for _, addr := range append([]common.Address{sender, feePayer, coinbase, target}, precompiles...) {
+		require.True(t, statedb.AddressInAccessList(addr), "prepared address %s became cold", addr)
+	}
+	_, warm := statedb.SlotInAccessList(target, preparedSlot)
+	require.True(t, warm, "prepared slot became cold")
+	_, warm = statedb.SlotInAccessList(target, frameSlot)
+	require.False(t, warm, "slot touched only in the reverted frame stayed warm")
+
+	nextSender := common.HexToAddress("0x1005")
+	statedb.Prepare(rules, nextSender, common.Address{}, coinbase, nil, precompiles, nil)
+	require.True(t, statedb.AddressInAccessList(nextSender))
+	require.False(t, statedb.AddressInAccessList(sender))
+	require.False(t, statedb.AddressInAccessList(target))
 }

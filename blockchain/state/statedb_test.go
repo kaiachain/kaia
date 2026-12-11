@@ -740,6 +740,44 @@ func TestMissingTrieNodes(t *testing.T) {
 	}
 }
 
+func TestPreparedAccessListOuterSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rules params.Rules
+	}{
+		{"new list", params.Rules{IsKore: true, IsShanghai: true, IsCancun: true}},
+		{"existing list", params.Rules{IsShanghai: true, IsCancun: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := database.NewMemoryDBManager()
+			statedb, err := New(common.Hash{}, NewDatabase(mem), nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			used := common.HexToAddress("0x1001")
+			sender := common.HexToAddress("0x1002")
+			coinbase := common.HexToAddress("0x1003")
+			listed := common.HexToAddress("0x1004")
+			slot := common.HexToHash("0x01")
+
+			statedb.AddSlotToAccessList(used, slot)
+			snapshot := statedb.Snapshot()
+			statedb.Prepare(tc.rules, sender, common.Address{}, coinbase, nil, nil,
+				types.AccessList{{Address: listed, StorageKeys: []common.Hash{slot}}})
+
+			assert.True(t, statedb.AddressInAccessList(coinbase))
+			_, warm := statedb.SlotInAccessList(listed, slot)
+			assert.True(t, warm)
+			statedb.RevertToSnapshot(snapshot)
+			assert.False(t, statedb.AddressInAccessList(sender))
+			assert.False(t, statedb.AddressInAccessList(coinbase))
+			assert.False(t, statedb.AddressInAccessList(listed))
+			_, warm = statedb.SlotInAccessList(used, slot)
+			assert.Equal(t, !tc.rules.IsKore, warm)
+		})
+	}
+}
+
 func TestStateDBAccessList(t *testing.T) {
 	// Some helpers
 	addr := func(a string) common.Address {
