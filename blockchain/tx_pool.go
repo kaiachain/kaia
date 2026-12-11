@@ -242,9 +242,14 @@ type TxPool struct {
 	signer            types.Signer
 	mu                sync.RWMutex
 
-	currentBlockNumber uint64                    // Current block number
-	currentState       *state.StateDB            // Current state in the blockchain head
-	pendingNonce       map[common.Address]uint64 // Pending nonce tracking virtual nonces
+	currentBlockNumber uint64         // Current block number
+	currentState       *state.StateDB // Current state in the blockchain head
+	// preCommitHead is the block the pool was last reset to from a pre-commit
+	// snapshot. It is set by that reset and cleared when the head event of
+	// the block confirms it or when the pool is reset to another block.
+	// Protected by mu.
+	preCommitHead *types.Block
+	pendingNonce  map[common.Address]uint64 // Pending nonce tracking virtual nonces
 
 	locals  *accountSet // Set of local transaction to exempt from eviction rules
 	journal *txJournal  // Journal of local transaction to back up to disk
@@ -309,7 +314,10 @@ func NewTxPool(config TxPoolConfig, chainconfig *params.ChainConfig, chain block
 	}
 	pool.locals = newAccountSet(pool.signer)
 	pool.priced = newTxPricedList(pool.all)
-	pool.reset(nil, chain.CurrentBlock().Header(), nil)
+	// The event loop starts from the block the pool is reset to here, not
+	// from a second read of the chain head.
+	head := chain.CurrentBlock()
+	pool.reset(nil, head.Header(), nil)
 
 	// If local transactions and journaling is enabled, load from disk
 	if !config.NoLocals && config.Journal != "" {
@@ -333,7 +341,7 @@ func NewTxPool(config TxPoolConfig, chainconfig *params.ChainConfig, chain block
 
 	// Start the event loop and return
 	pool.wg.Add(3)
-	go pool.loop()
+	go pool.loop(head)
 	go pool.handleTxMsg()
 	go pool.handleTxFeed()
 
@@ -348,8 +356,9 @@ func NewTxPool(config TxPoolConfig, chainconfig *params.ChainConfig, chain block
 
 // loop is the transaction pool's main event loop, waiting for and reacting to
 // outside blockchain events as well as for various reporting and transaction
-// eviction events.
-func (pool *TxPool) loop() {
+// eviction events. head is the block NewTxPool reset the pool to; NewTxPool does
+// not check whether that reset installed a state.
+func (pool *TxPool) loop(head *types.Block) {
 	defer pool.wg.Done()
 
 	// Start the stats reporting and transaction eviction tickers
@@ -364,8 +373,14 @@ func (pool *TxPool) loop() {
 	journal := time.NewTicker(pool.config.JournalInterval)
 	defer journal.Stop()
 
-	// Track the previous head headers for transaction reorgs
-	head := pool.chain.CurrentBlock()
+	// head is the cursor of this loop, the previous head for transaction
+	// reorgs. It starts at the block NewTxPool reset the pool to and advances
+	// on the events the loop handles. It can differ from the block of the
+	// installed pool state: after a reset that failed or gave up before it
+	// installed a state, and after a lockedReset from outside the loop (the
+	// Redis block subscription and the RocksDB secondary update,
+	// BlockSubscriptionLoop and CurrentBlockUpdateLoop in blockchain.go), which
+	// installs a state without moving the cursor.
 
 	// Keep waiting for and reacting to the various events
 	for {
@@ -383,6 +398,9 @@ func (pool *TxPool) loop() {
 			// is retried via the ChainHeadEvent path instead of deduped away.
 			if pool.currentBlockNumber == ev.Block.NumberU64() {
 				head = ev.Block
+				// Remember the block: its head event is the only one that
+				// does not need a reset of its own.
+				pool.preCommitHead = ev.Block
 			}
 			pool.mu.Unlock()
 
@@ -390,10 +408,20 @@ func (pool *TxPool) loop() {
 		case ev := <-pool.chainHeadCh:
 			if ev.Block != nil {
 				pool.saveAndPruneBlobStorage(ev.Block)
-				if ev.Block.Hash() == head.Hash() {
-					continue // already reset via ChainPreCommitEvent
-				}
 				pool.mu.Lock()
+				// The reset is skipped only when this event confirms the block
+				// the pool was reset to from its pre-commit snapshot and has
+				// not left since. Every other head event goes on to the
+				// current-root check and, if it passes, resets the pool, even
+				// one for the block the loop is on already: the pool state
+				// need not be that block's (start-up, a reset that gave up),
+				// and only a reset brings it there.
+				if pre := pool.preCommitHead; pre != nil && pre.Hash() == ev.Block.Hash() {
+					pool.preCommitHead = nil
+					head = ev.Block
+					pool.mu.Unlock()
+					continue
+				}
 				currBlock := pool.chain.CurrentBlock()
 				if ev.Block.Root() != currBlock.Root() {
 					pool.mu.Unlock()
@@ -568,6 +596,9 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 	pool.currentState = stateDB
 	pool.pendingNonce = make(map[common.Address]uint64)
 	pool.currentBlockNumber = newHead.Number.Uint64()
+	// The pool has left the block of its last pre-commit reset; the
+	// pre-commit path sets it again.
+	pool.preCommitHead = nil
 
 	// Inject any transactions discarded due to reorgs
 	logger.Debug("Reinjecting stale transactions", "count", len(reinject))
