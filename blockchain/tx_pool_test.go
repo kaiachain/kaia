@@ -5388,3 +5388,411 @@ func TestChainPreCommitConfirmed(t *testing.T) {
 	require.Equal(t, uint64(1), f.pool.CurrentBlockNumber())
 	require.Nil(t, f.pool.Get(f.tx.Hash()))
 }
+
+// blobGuardFixture is a pool with blob storage and one funded sender. Blocks
+// carry blob transactions without sidecars, as blocks received from the
+// network do. Each block has its own state root and state, which the chain of
+// the fixture returns for that root.
+type blobGuardFixture struct {
+	pool    *TxPool
+	bc      *testBlockChain
+	key     *ecdsa.PrivateKey
+	from    common.Address
+	parent  *types.Block
+	now     *big.Int
+	roots   int64
+	missing <-chan *MissingBlobSidecar
+}
+
+func newBlobGuardFixture(t *testing.T) *blobGuardFixture {
+	t.Helper()
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+	bc := &testBlockChain{statedb: statedb, gasLimit: 1000000, chainHeadFeed: new(event.Feed), txMap: make(map[common.Hash]*types.Transaction)}
+	cfg := params.TestKaiaConfig("osaka")
+	cfg.Governance.KIP71.LowerBoundBaseFee = 1
+	cfg.Governance.KIP71.UpperBoundBaseFee = 1
+	poolCfg := testTxPoolConfig
+	blobCfg := DefaultBlobStorageConfig(t.TempDir())
+	poolCfg.BlobStorageConfig = &blobCfg
+	pool := NewTxPool(poolCfg, cfg, bc, &dummyGovModule{chainConfig: cfg})
+	t.Cleanup(pool.Stop)
+
+	key, _ := crypto.GenerateKey()
+	f := &blobGuardFixture{
+		pool: pool, bc: bc, key: key, from: crypto.PubkeyToAddress(key.PublicKey),
+		parent: bc.CurrentBlock(), now: big.NewInt(time.Now().Unix()), missing: pool.SubscribeMissingBlobSidecars(),
+	}
+	testAddBalance(pool, f.from, big.NewInt(params.KAIA))
+	bc.blocks = new(sync.Map)
+	bc.blocks.Store(f.parent.Hash(), f.parent)
+	bc.stateByRoot = new(sync.Map)
+	return f
+}
+
+// blobTx returns a blob transaction of the sender with its sidecar.
+func (f *blobGuardFixture) blobTx(nonce uint64) *types.Transaction {
+	return blobTransaction(nonce, 100000, big.NewInt(1000), big.NewInt(100), f.pool.blobBaseFee, f.key, 1, nil)
+}
+
+// block returns a child of parent that contains the transactions (blob
+// transactions without their sidecars) and leaves the sender at the nonce.
+func (f *blobGuardFixture) block(parent *types.Block, nonce uint64, txs ...*types.Transaction) (*types.Block, *state.StateDB) {
+	f.roots++
+	root := common.BigToHash(big.NewInt(0x1000 + f.roots))
+	statedb := f.bc.statedb.Copy()
+	statedb.SetNonce(f.from, nonce)
+	f.bc.stateByRoot.Store(root, statedb)
+	body := make([]*types.Transaction, len(txs))
+	for i, tx := range txs {
+		body[i] = tx
+		if tx.Type() == types.TxTypeEthereumBlob {
+			body[i] = tx.WithoutBlobTxSidecar()
+		}
+	}
+	header := &types.Header{Number: new(big.Int).Add(parent.Number(), common.Big1), ParentHash: parent.Hash(), Time: f.now, Root: root, Extra: []byte{byte(f.roots)}}
+	return types.NewBlock(header, body, nil), statedb
+}
+
+// snapshot sends the pre-commit event of the block.
+func (f *blobGuardFixture) snapshot(block *types.Block, statedb *state.StateDB) {
+	f.bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: statedb.Copy()})
+}
+
+// head makes the block the chain head and sends its head event.
+func (f *blobGuardFixture) head(block *types.Block) {
+	f.bc.blocks.Store(block.Hash(), block)
+	f.bc.head.Store(block)
+	f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: block})
+}
+
+// requireSaved waits until the sidecar of the transaction is in the blob
+// storage for the block, and checks that it was not reported as missing.
+func (f *blobGuardFixture) requireSaved(t *testing.T, block *types.Block, tx *types.Transaction) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case m := <-f.missing:
+			t.Fatalf("sidecar of block %v reported missing although the pool had it", m.BlockNum)
+		default:
+		}
+		got, err := f.pool.GetBlobSidecarFromStorage(block.Number(), 0)
+		if err == nil && got != nil {
+			require.Equal(t, tx.BlobTxSidecar().Commitments, got.Commitments)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sidecar of block %d was not saved: %v", block.NumberU64(), err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// requireInPool checks that the blob transaction is in the pool with its sidecar.
+func (f *blobGuardFixture) requireInPool(t *testing.T, tx *types.Transaction) {
+	t.Helper()
+	sidecar, err := f.pool.GetBlobSidecarFromPool(tx.Hash())
+	require.NoError(t, err)
+	require.NotNil(t, sidecar)
+}
+
+// requireNotTaken waits until the pool has handled the events sent so far and
+// checks that it is still on the given height with the blob transaction in it.
+func (f *blobGuardFixture) requireNotTaken(t *testing.T, height uint64, tx *types.Transaction) {
+	t.Helper()
+	waitPreCommitEventsHandled(t, f.pool)
+	waitHeadEventsHandled(t, f.pool)
+	require.Equal(t, height, f.pool.CurrentBlockNumber(), "the snapshot must not apply while a blob sidecar is at stake")
+	f.requireInPool(t, tx)
+}
+
+// TestPreCommitResetGuardsBlobSidecars: a node stores the blob sidecars of a
+// new head from its own pool, in the head event of the block, before the pool
+// is reset. An early reset removes transactions from the pool first, so the
+// pool does not take it while a blob transaction is in the announced block or
+// anywhere in the pool.
+func TestPreCommitResetGuardsBlobSidecars(t *testing.T) {
+	t.Run("blob block: snapshot, then head event", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx := f.blobTx(0)
+		require.NoError(t, f.pool.AddRemote(tx))
+		block, statedb := f.block(f.parent, 1, tx)
+		f.snapshot(block, statedb)
+		f.requireNotTaken(t, 0, tx)
+		f.head(block)
+		f.requireSaved(t, block, tx)
+		waitPoolHead(t, f.pool, 1)
+		_, err := f.pool.GetBlobSidecarFromPool(tx.Hash())
+		require.Error(t, err, "the head event resets the pool after it stored the sidecar")
+	})
+	t.Run("blob block that the pool has no transaction of", func(t *testing.T) {
+		// The decision does not depend on the pool holding the transaction.
+		f := newBlobGuardFixture(t)
+		block, statedb := f.block(f.parent, 1, f.blobTx(0))
+		f.snapshot(block, statedb)
+		waitPreCommitEventsHandled(t, f.pool)
+		require.Equal(t, uint64(0), f.pool.CurrentBlockNumber())
+		f.head(block)
+		waitPoolHead(t, f.pool, 1)
+	})
+	t.Run("two blob blocks, both snapshots before the first head event", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx0, tx1 := f.blobTx(0), f.blobTx(1)
+		require.NoError(t, f.pool.AddRemote(tx0))
+		require.NoError(t, f.pool.AddRemote(tx1))
+		block0, state0 := f.block(f.parent, 1, tx0)
+		block1, state1 := f.block(block0, 2, tx1)
+		f.snapshot(block0, state0)
+		f.snapshot(block1, state1)
+		f.requireNotTaken(t, 0, tx1)
+		f.head(block0)
+		f.requireSaved(t, block0, tx0)
+		f.head(block1)
+		f.requireSaved(t, block1, tx1)
+		waitPoolHead(t, f.pool, 2)
+	})
+	t.Run("plain block while the pool holds a blob transaction", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx := f.blobTx(0)
+		require.NoError(t, f.pool.AddRemote(tx))
+		plain, statedb := f.block(f.parent, 0)
+		f.snapshot(plain, statedb)
+		f.requireNotTaken(t, 0, tx)
+		f.head(plain)
+		waitPoolHead(t, f.pool, 1)
+		f.requireInPool(t, tx)
+	})
+	t.Run("plain block while the pool holds a queued blob transaction", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx := f.blobTx(3) // nonce gap: queued, not pending
+		require.NoError(t, f.pool.AddRemote(tx))
+		pending, queued := f.pool.Stats()
+		require.Equal(t, []int{0, 1}, []int{pending, queued})
+		plain, statedb := f.block(f.parent, 0)
+		f.snapshot(plain, statedb)
+		f.requireNotTaken(t, 0, tx)
+	})
+	t.Run("plain block and no blob transaction in the pool: early reset", func(t *testing.T) {
+		// The optimisation itself: the pool reaches the block on the
+		// snapshot alone, before any head event.
+		f := newBlobGuardFixture(t)
+		plain, statedb := f.block(f.parent, 0)
+		f.snapshot(plain, statedb)
+		waitPoolHead(t, f.pool, 1)
+	})
+	t.Run("plain candidate with a competing transaction, blob sibling becomes the head", func(t *testing.T) {
+		// The pool holds a blob transaction. A plain candidate includes
+		// another transaction of the same sender and nonce. Its early reset
+		// would move the nonce forward and evict the blob transaction with
+		// its sidecar. The candidate is never written; the block that
+		// becomes the head includes the blob transaction.
+		for _, order := range []string{"snapshot first", "head event first"} {
+			t.Run(order, func(t *testing.T) {
+				f := newBlobGuardFixture(t)
+				tx := f.blobTx(0)
+				require.NoError(t, f.pool.AddRemote(tx))
+				competing := pricedTransaction(0, 100000, big.NewInt(1000), f.key)
+				candidate, candidateState := f.block(f.parent, 1, competing)
+				canonical, _ := f.block(f.parent, 1, tx)
+
+				if order == "snapshot first" {
+					f.snapshot(candidate, candidateState)
+					f.requireNotTaken(t, 0, tx)
+					f.head(canonical)
+				} else {
+					f.head(canonical)
+					f.snapshot(candidate, candidateState)
+				}
+				f.requireSaved(t, canonical, tx)
+				waitPoolHead(t, f.pool, 1)
+			})
+		}
+	})
+	t.Run("blob transaction admitted after an early reset onto a block that is not written", func(t *testing.T) {
+		// The pool is on the state of an unwritten plain block when the blob
+		// transaction arrives. The head event of the block that is written
+		// instead stores the sidecar if that block includes the transaction,
+		// and leaves the transaction in the pool otherwise.
+		for _, included := range []bool{true, false} {
+			t.Run(fmt.Sprintf("sibling includes it=%v", included), func(t *testing.T) {
+				f := newBlobGuardFixture(t)
+				unwritten, statedb := f.block(f.parent, 0)
+				f.snapshot(unwritten, statedb)
+				waitPoolHead(t, f.pool, 1)
+
+				tx := f.blobTx(0)
+				require.NoError(t, f.pool.AddRemote(tx))
+				if included {
+					sibling, _ := f.block(f.parent, 1, tx)
+					f.head(sibling)
+					f.requireSaved(t, sibling, tx)
+					return
+				}
+				sibling, _ := f.block(f.parent, 0)
+				f.head(sibling)
+				// A plain child of the sibling shows that the pool is on the
+				// sibling; with the blob transaction in the pool its snapshot
+				// does not apply, its head event does.
+				child, _ := f.block(sibling, 0)
+				f.head(child)
+				waitPoolHead(t, f.pool, 2)
+				f.requireInPool(t, tx)
+				require.Empty(t, f.missing)
+			})
+		}
+	})
+}
+
+// TestRewindThenDelayedHeadStoresSidecar: the pool holds a blob transaction.
+// The chain is rewound and two replacement blocks are written; the first
+// includes the blob transaction. The head event of the second block is
+// handled before the head event of the first. The pool cannot walk from its
+// old head, which the rewind removed, so the reset for the second block gives
+// up and leaves the pool as it is (TestResetGivesUpWhenOldBranchCannotBeWalked).
+// The transaction is therefore still in the pool when the delayed head event
+// of the first block looks for it, and its sidecar is stored, as it is
+// without the pre-commit path.
+func TestRewindThenDelayedHeadStoresSidecar(t *testing.T) {
+	f := newBlobGuardFixture(t)
+	tx := f.blobTx(0)
+	require.NoError(t, f.pool.AddRemote(tx))
+
+	// A plain block becomes the head; its snapshot is declined by the guard.
+	old, oldState := f.block(f.parent, 0)
+	f.snapshot(old, oldState)
+	f.requireNotTaken(t, 0, tx)
+	f.head(old)
+	waitPoolHead(t, f.pool, 1)
+	f.requireInPool(t, tx)
+
+	// Rewind, then two replacement blocks.
+	f.bc.blocks.Delete(old.Hash())
+	first, firstState := f.block(f.parent, 1, tx)
+	second, _ := f.block(first, 1)
+	f.snapshot(first, firstState)
+	f.bc.blocks.Store(first.Hash(), first)
+	f.head(second)
+	f.requireNotTaken(t, 1, tx)
+
+	f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: first})
+	f.requireSaved(t, first, tx)
+}
+
+// TestKnownLimitBlobRefusedOnUnwrittenBlock pins a KNOWN LIMIT of the
+// pre-commit path; it does not describe wanted behaviour. A change that
+// removes the limit has to change this test deliberately.
+//
+// While the pool is on the state of an announced block that is then not
+// written, arriving transactions are checked against that state. A valid
+// transaction can be refused, here a blob transaction with a nonce the
+// unwritten block used. The pool never holds it. When the block that becomes
+// the head includes it, the sidecar is not stored from the local pool, and
+// the node reports it missing, as it does for any sidecar it does not hold.
+// Without the pre-commit path the pool is still on the parent state, admits
+// the transaction and stores the sidecar.
+func TestKnownLimitBlobRefusedOnUnwrittenBlock(t *testing.T) {
+	f := newBlobGuardFixture(t)
+
+	// A plain block that uses nonce 0 of the sender is announced. The pool
+	// holds no blob transaction, so it takes the early reset. The block is
+	// never written.
+	competing := pricedTransaction(0, 100000, big.NewInt(1000), f.key)
+	unwritten, unwrittenState := f.block(f.parent, 1, competing)
+	f.snapshot(unwritten, unwrittenState)
+	waitPoolHead(t, f.pool, 1)
+
+	tx := f.blobTx(0)
+	require.ErrorIs(t, f.pool.AddRemote(tx), ErrNonceTooLow)
+
+	canonical, _ := f.block(f.parent, 1, tx)
+	f.head(canonical)
+	select {
+	case m := <-f.missing:
+		require.Equal(t, tx.Hash(), m.TxHash)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no missing-sidecar notice: the known limit seems to be gone; update this test")
+	}
+	_, err := f.pool.GetBlobSidecarFromStorage(canonical.Number(), 0)
+	require.Error(t, err)
+}
+
+// TestTxLookupBlobCount: the guard asks the pool whether it holds a blob
+// transaction. The count is kept where transactions enter and leave the
+// lookup; after every kind of pool operation it must equal a full scan.
+func TestTxLookupBlobCount(t *testing.T) {
+	f := newBlobGuardFixture(t)
+	pool := f.pool
+	check := func(step string, want int) {
+		t.Helper()
+		scan := 0
+		pool.all.Range(func(_ common.Hash, tx *types.Transaction) bool {
+			if tx.Type() == types.TxTypeEthereumBlob {
+				scan++
+			}
+			return true
+		})
+		require.Equal(t, scan, pool.all.BlobCount(), step)
+		require.Equal(t, want, scan, step)
+	}
+	check("empty pool", 0)
+
+	plain := pricedTransaction(0, 100000, big.NewInt(1000), f.key)
+	require.NoError(t, pool.AddRemote(plain))
+	check("plain transaction added", 0)
+
+	// A second sender with blob transactions: one pending, one queued behind a gap.
+	key2, _ := crypto.GenerateKey()
+	from2 := crypto.PubkeyToAddress(key2.PublicKey)
+	testAddBalance(pool, from2, big.NewInt(params.KAIA))
+	blob := func(nonce uint64, key *ecdsa.PrivateKey) *types.Transaction {
+		return blobTransaction(nonce, 100000, big.NewInt(1000), big.NewInt(100), pool.blobBaseFee, key, 1, nil)
+	}
+	b0, b2 := blob(0, key2), blob(2, key2)
+	require.NoError(t, pool.AddRemote(b0))
+	check("pending blob transaction added", 1)
+	require.NoError(t, pool.AddRemote(b2))
+	check("queued blob transaction added", 2)
+	require.Error(t, pool.AddRemote(b0))
+	check("known transaction offered again", 2)
+
+	// Filling the gap promotes the queued transaction.
+	b1 := blob(1, key2)
+	require.NoError(t, pool.AddRemote(b1))
+	pending, queued := pool.Stats()
+	require.Equal(t, []int{4, 0}, []int{pending, queued})
+	check("gap filled, queued transaction promoted", 3)
+
+	// A batch through the path the network uses.
+	key3, _ := crypto.GenerateKey()
+	testAddBalance(pool, crypto.PubkeyToAddress(key3.PublicKey), big.NewInt(params.KAIA))
+	for _, err := range pool.AddRemotes([]*types.Transaction{blob(0, key3), blob(1, key3)}) {
+		require.NoError(t, err)
+	}
+	check("batch added", 5)
+
+	// A reset onto a state in which two of them are mined removes those.
+	testSetNonce(pool, from2, 2)
+	pool.lockedReset(nil, f.parent.Header())
+	check("reset after two were mined", 3)
+
+	// Eviction of a single transaction, and of one whose removal demotes its successor.
+	pool.mu.Lock()
+	pool.removeTx(b2.Hash(), true)
+	pool.mu.Unlock()
+	check("transaction removed", 2)
+	pool.mu.Lock()
+	for hash := range pool.all.txs {
+		if tx := pool.all.Get(hash); tx.Type() == types.TxTypeEthereumBlob && tx.Nonce() == 0 {
+			pool.removeTx(hash, true)
+		}
+	}
+	pool.mu.Unlock()
+	check("head of an account removed", 1)
+
+	// Clear replaces the lookup. (SetGasPrice does too, but only before the
+	// Magma fork, when there are no blob transactions.)
+	pool.Clear()
+	check("cleared", 0)
+	require.NoError(t, pool.AddRemote(blob(2, key3)))
+	check("added after clear", 1)
+}
