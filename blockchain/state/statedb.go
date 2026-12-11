@@ -1264,40 +1264,56 @@ func (s *StateDB) GetContractStorageRoot(contractAddr common.Address) (common.Ex
 // Potential EIPs:
 // - Reset transient storage(1153)
 func (s *StateDB) Prepare(rules params.Rules, sender, feepayer, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
-	// The initial population below bypasses the journal: the list is rebuilt
-	// wholesale here on every transaction and is never read between a cross-
-	// Prepare revert and the next Prepare, so the entries need no undo.
-	if rules.IsKore {
-		// Clear out any leftover from previous executions
-		al := newAccessList()
-		s.accessList = al
+	// Reset transient storage at the beginning of transaction execution.
+	s.transientStorage = newTransientStorage()
 
-		al.AddAddress(sender)
-		if !common.EmptyAddress(feepayer) {
-			al.AddAddress(feepayer)
+	if !rules.IsKore {
+		// A custom chain can enable the later forks without Kore. The list
+		// is reused in that case, so a revert must undo only these additions.
+		if rules.IsShanghai {
+			s.AddAddressToAccessList(coinbase)
 		}
-		if dst != nil {
-			al.AddAddress(*dst)
-			// If it's a create-tx, the destination will be added inside evm.create
+		if rules.IsCancun {
+			for _, el := range list {
+				s.AddAddressToAccessList(el.Address)
+				for _, key := range el.StorageKeys {
+					s.AddSlotToAccessList(el.Address, key)
+				}
+			}
 		}
-		for _, addr := range precompiles {
-			al.AddAddress(addr)
-		}
+		return
+	}
+
+	// Intra-transaction snapshots are taken after preparation. If the
+	// caller already took a snapshot, undo all initial entries together.
+	al := newAccessList()
+	s.accessList = al
+	if len(s.validRevisions) > 0 {
+		s.journal.append(accessListPrepareChange{})
+	}
+
+	al.AddAddress(sender)
+	if !common.EmptyAddress(feepayer) {
+		al.AddAddress(feepayer)
+	}
+	if dst != nil {
+		al.AddAddress(*dst)
+		// If it's a create-tx, the destination will be added inside evm.create.
+	}
+	for _, addr := range precompiles {
+		al.AddAddress(addr)
 	}
 	if rules.IsShanghai {
-		s.accessList.AddAddress(coinbase)
+		al.AddAddress(coinbase)
 	}
 	if rules.IsCancun {
-		// Optional accessList is the accessList mentioned through tx args.
 		for _, el := range list {
-			s.accessList.AddAddress(el.Address)
+			al.AddAddress(el.Address)
 			for _, key := range el.StorageKeys {
-				s.accessList.AddSlot(el.Address, key)
+				al.AddSlot(el.Address, key)
 			}
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
-	s.transientStorage = newTransientStorage()
 }
 
 // AddAddressToAccessList adds the given address to the access list
