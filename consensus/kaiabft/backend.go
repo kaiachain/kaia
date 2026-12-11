@@ -520,20 +520,27 @@ func (b *backend) cleanupSealState(ch chan *types.Result) {
 // Verify, Commit, Broadcast — called from the state machine
 // ---------------------------------------------------------------------------
 
-func (b *backend) verify(proposal bft.Proposal) (time.Duration, error) {
+// verifyPrework rejects a blacklisted or body-invalid proposal. It is cheap and
+// stateless (no execution), so it runs before speculative execution starts.
+func (b *backend) verifyPrework(proposal bft.Proposal) error {
+	block, ok := proposal.(*types.Block)
+	if !ok {
+		return errors.New("kaiabft: invalid proposal type")
+	}
+	if b.chain.HasBadBlock(block.Hash()) {
+		return blockchain.ErrBlacklistedHash
+	}
+	return b.verifyBody(block)
+}
+
+// verifyHeader verifies the header of the proposed block. The proposal entry
+// point skips the committed-seal rules by construction, so every other rule is
+// enforced here and any failure rejects the proposal.
+func (b *backend) verifyHeader(proposal bft.Proposal) (time.Duration, error) {
 	block, ok := proposal.(*types.Block)
 	if !ok {
 		return 0, errors.New("kaiabft: invalid proposal type")
 	}
-	if b.chain.HasBadBlock(block.Hash()) {
-		return 0, blockchain.ErrBlacklistedHash
-	}
-	if err := b.verifyBody(block); err != nil {
-		return 0, err
-	}
-	// Verify the header of the proposed block. The proposal entry point skips the
-	// committed-seal rules by construction, so every other rule is enforced here and
-	// any failure rejects the proposal.
 	err := b.chain.ValidateProposalHeader(block.Header())
 	if err == nil {
 		return 0, nil
