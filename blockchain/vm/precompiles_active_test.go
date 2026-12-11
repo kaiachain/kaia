@@ -59,6 +59,10 @@ func TestActivePrecompilesMatchesLegacy(t *testing.T) {
 		{"cancun", params.Rules{IsIstanbul: true, IsKore: true, IsShanghai: true, IsCancun: true}},
 		{"prague", params.Rules{IsIstanbul: true, IsKore: true, IsShanghai: true, IsCancun: true, IsPrague: true}},
 		{"osaka", params.Rules{IsIstanbul: true, IsKore: true, IsShanghai: true, IsCancun: true, IsPrague: true, IsOsaka: true}},
+		{"kore without istanbul", params.Rules{IsKore: true}},
+		{"cancun without istanbul", params.Rules{IsCancun: true}},
+		{"prague without istanbul", params.Rules{IsPrague: true}},
+		{"osaka without istanbul", params.Rules{IsOsaka: true}},
 	}
 	for _, f := range forks {
 		got := sortedAddrs(ActivePrecompiles(f.rules))

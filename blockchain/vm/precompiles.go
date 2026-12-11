@@ -224,26 +224,31 @@ func init() {
 	activeAddressesIstanbul = withCompat(PrecompiledAddressIstanbul)
 }
 
-// ActivePrecompiles returns the precompiles enabled with the current configuration.
-// This is a variable so that it can be overridden in tests (e.g. EEST) to exclude
+// ActivePrecompiles returns the read-only list of precompiles enabled with the
+// current configuration. Tests (e.g. EEST) can override this function to exclude
 // the vmversion0 compatibility addresses from the access list.
 var ActivePrecompiles = func(rules params.Rules) []common.Address {
-	// Prebuilt per-fork slices; the >=istanbul ones carry the vmversion0
-	// compatibility addresses appended at init. Callers must not mutate.
+	var base, withCompat []common.Address
 	switch {
 	case rules.IsOsaka:
-		return activeAddressesOsaka
+		base, withCompat = PrecompiledAddressOsaka, activeAddressesOsaka
 	case rules.IsPrague:
-		return activeAddressesPrague
+		base, withCompat = PrecompiledAddressPrague, activeAddressesPrague
 	case rules.IsCancun:
-		return activeAddressesCancun
+		base, withCompat = PrecompiledAddressCancun, activeAddressesCancun
 	case rules.IsKore:
-		return activeAddressesKore
+		base, withCompat = PrecompiledAddressKore, activeAddressesKore
 	case rules.IsIstanbul:
 		return activeAddressesIstanbul
 	default:
 		return PrecompiledAddressesByzantium
 	}
+	// Legacy compatibility depends on Istanbul even when the caller builds
+	// Rules directly with a later fork enabled.
+	if rules.IsIstanbul {
+		return withCompat
+	}
+	return base
 }
 
 // ActivePrecompiledContracts returns the precompiled contracts enabled with the current configuration.
