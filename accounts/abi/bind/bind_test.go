@@ -2066,6 +2066,12 @@ func TestGolangBindings(t *testing.T) {
 	execGo("mod", "edit", "-x", "-require", "github.com/kaiachain/kaia@v0.0.0-local", "-replace", "github.com/kaiachain/kaia="+filepath.Join(pwd, "..", "..", "..")) // Repo root
 	execGo("mod", "edit", "-x", "-replace", "github.com/erigontech/erigon-lib=github.com/kaiachain/kaia-erigon/erigon-lib@v0.0.0-20251014143208-04410a8d11b7")       // Taken from go.mod
 	execGo("mod", "edit", "-x", "-replace", "github.com/holiman/bloomfilter/v2=github.com/AskAlexSharov/bloomfilter/v2@v2.0.9")                                      // Taken from go.mod
+	// Seed go.sum from the repo so tidy does not need to query sum.golang.org for already-pinned modules.
+	if sum, err := os.ReadFile(filepath.Join(pwd, "..", "..", "..", "go.sum")); err == nil {
+		if err := os.WriteFile(filepath.Join(pkg, "go.sum"), sum, 0o600); err != nil {
+			t.Fatalf("failed to seed go.sum: %v", err)
+		}
+	}
 	execGo("mod", "tidy")
 	execGo("test", "-v", "-count", "1", "-timeout", "1m")
 }
