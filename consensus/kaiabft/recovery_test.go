@@ -622,11 +622,34 @@ func TestRecoveryHighestClaimSelection(t *testing.T) {
 		_, err = judge.verifyPreprepareJustification(&bft.Preprepare{View: target, Proposal: z, RoundChangeCertificate: justification, PreparedMessages: prepared.Messages})
 		require.NoError(t, err)
 
-		// A claim for a block this node found bad is void.
+		// An import can record the retained lock as bad after the round starts.
+		judge.startNewRound(target.Round)
+		require.True(t, judge.isHashLocked())
 		s.nodes[1].chain.bad[z.Hash()] = true
 		highest, _, err = judge.verifyRoundChangeCertificate(rcc, target)
 		require.NoError(t, err)
 		require.Equal(t, int64(0), highest.Int64(), "the void Z@1 claim no longer wins")
+		pp := &bft.Preprepare{View: target, Proposal: x, RoundChangeCertificate: rcc, PreparedMessages: xVotes}
+		require.NoError(t, judge.handleMsg(s.nodes[2].signPreprepare(pp)))
+		require.Equal(t, statePreprepared, judge.state)
+		// A timeout before a new prepare quorum must advertise X@0.
+		before := len(s.sent)
+		s.timeout(1)
+		for _, payload := range s.sent[before:] {
+			var msg bft.Message
+			require.NoError(t, msg.FromPayloadForFork(payload, s.isPermissionlessAt, bft.GetSignatureAddress))
+			if msg.Code != bft.MsgRoundChange || msg.Address != s.addrs[1] {
+				continue
+			}
+			var rc bft.RoundChange
+			require.NoError(t, msg.Decode(&rc))
+			require.Equal(t, viewAt(1, 3), rc.View)
+			require.NotNil(t, rc.Prepared)
+			require.Equal(t, x.Hash(), rc.Prepared.Digest)
+			require.Equal(t, xCert.View.Round, rc.Prepared.Round)
+			return
+		}
+		t.Fatal("missing round change from the recovering validator")
 	})
 }
 
