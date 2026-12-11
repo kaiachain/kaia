@@ -51,6 +51,9 @@ type KafkaSuite struct {
 func (s *KafkaSuite) SetupTest() {
 	s.conf = GetDefaultKafkaConfig()
 	s.conf.Brokers = []string{"kafka:9092"}
+	// Newly created topics may take a while to elect partition leaders.
+	s.conf.SaramaConfig.Producer.Retry.Max = 10
+	s.conf.SaramaConfig.Producer.Retry.Backoff = 500 * time.Millisecond
 	kfk, err := NewKafka(s.conf)
 	if err == sarama.ErrOutOfBrokers {
 		s.T().Log("Failed connecting to brokers", s.conf.Brokers)
