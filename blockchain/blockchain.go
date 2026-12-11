@@ -2160,7 +2160,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 			// Process block using the parent state as reference point.
 			receipts, logs, usedGas, internalTxTraces, procStats, err = bc.processor.Process(block, stateDB, bc.vmConfig)
 			if err != nil {
-				bc.reportBlock(block, receipts, err)
+				bc.reportExecutionFailure(block, receipts, stateDB, err)
 				atomic.StoreUint32(&followupInterrupt, 1)
 				return i, events, coalescedLogs, err
 			}
@@ -2168,7 +2168,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 			// Validate the state using the default validator
 			err = bc.validator.ValidateState(block, parent, stateDB, receipts, usedGas)
 			if err != nil {
-				bc.reportBlock(block, receipts, err)
+				bc.reportExecutionFailure(block, receipts, stateDB, err)
 				atomic.StoreUint32(&followupInterrupt, 1)
 				return i, events, coalescedLogs, err
 			}
