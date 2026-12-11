@@ -63,6 +63,7 @@ func newTestWorker(t *testing.T, ctrl *gomock.Controller, engine consensus.Engin
 	// commitNewWork stops at Pending.
 	takenCh := make(chan struct{}, 1)
 	txPool := mocks.NewMockTxPool(ctrl)
+	txPool.EXPECT().CurrentBlockNumber().Return(uint64(0)).AnyTimes()
 	txPool.EXPECT().Pending().DoAndReturn(func() (map[common.Address]types.Transactions, error) {
 		takenCh <- struct{}{}
 		if gate != nil {
@@ -338,6 +339,9 @@ func TestCommitNewWorkQualifiedOnly(t *testing.T) {
 			chain.EXPECT().Validator().Return(&fakeValidator{valset: mValset}).AnyTimes()
 			txPool := mocks.NewMockTxPool(ctrl)
 			if tc.prepareHeader {
+				// A qualified node waits for the pool to reach the parent height
+				// before it takes the pending snapshot; the parent here is block 0.
+				txPool.EXPECT().CurrentBlockNumber().Return(uint64(0)).AnyTimes()
 				txPool.EXPECT().Pending().Return(nil, nil)
 				chain.EXPECT().PrepareHeader(gomock.Any()).Return(errors.New("stop"))
 			}
