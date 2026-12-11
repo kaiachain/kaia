@@ -1139,30 +1139,6 @@ func TestLogReorgs(t *testing.T) {
 }
 
 func TestReorgSideEvent(t *testing.T) {
-	// This is a test that will fail probabilistically due to concurrency issue, so it needs to be retried.
-	// Success rate is 99%, so under 4 trials the failure rate is less than 1e^-6.
-	// Temporary fix: increase the number of trials. TODO: fix the concurrency issue.
-	// If successful, it will finish in about 0.500 seconds on average,
-	// and if it fails, it will finish in around 0.10 seconds.
-	// There should be no problem with retrying 4 times.
-	const trials = 4
-
-	var lastErr error
-	for range trials {
-		if lastErr = testReorgSideEvent(t); lastErr == nil {
-			return // success
-		}
-	}
-
-	t.Fatalf("TestReorgSideEvent failed after %d trials: %v", trials, lastErr)
-}
-
-func testReorgSideEvent(t *testing.T) error {
-	// Fix random seed for deterministic behavior in reorg decision
-	// This prevents flaky test failures due to random tie-breaking
-	rand.Seed(1)
-	defer rand.Seed(time.Now().UnixNano())
-
 	var (
 		db      = database.NewMemoryDBManager()
 		key1, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -1185,9 +1161,6 @@ func testReorgSideEvent(t *testing.T) error {
 
 	replacementBlocks, _ := GenerateChain(gspec.Config, genesis, faker.NewFaker(), db, 4, func(i int, gen *BlockGen) {
 		tx, err := types.SignTx(types.NewContractCreation(gen.TxNonce(addr1), new(big.Int), 1000000, new(big.Int), nil), signer, key1)
-		if i == 2 {
-			gen.OffsetTime(-9)
-		}
 		if err != nil {
 			t.Fatalf("failed to create tx: %v", err)
 		}
@@ -1195,29 +1168,16 @@ func testReorgSideEvent(t *testing.T) error {
 	})
 	chainSideCh := make(chan ChainSideEvent, 64)
 	blockchain.SubscribeChainSideEvent(chainSideCh)
-	if _, err := blockchain.InsertChain(replacementBlocks); err != nil {
+
+	// BlockScore is always 1, so replacementBlocks[2] ties chain[2] and isReorganizationRequired flips a coin.
+	if _, err := blockchain.InsertChain(replacementBlocks[:3]); err != nil {
+		t.Fatalf("failed to insert chain: %v", err)
+	}
+	tieWon := blockchain.CurrentBlock().Hash() == replacementBlocks[2].Hash()
+	if _, err := blockchain.InsertChain(replacementBlocks[3:]); err != nil {
 		t.Fatalf("failed to insert chain: %v", err)
 	}
 
-	// drain any remaining events after the test completes
-	defer func() {
-		drained := 0
-		for {
-			select {
-			case <-chainSideCh:
-				drained++
-			case <-time.After(100 * time.Millisecond):
-				if drained > 0 {
-					t.Logf("drained %d unexpected side events", drained)
-				}
-				return
-			}
-		}
-	}()
-
-	// first two block of the secondary chain are for a brief moment considered
-	// side chains because up to that point the first one is considered the
-	// heavier chain.
 	expectedSideHashes := map[common.Hash]bool{
 		replacementBlocks[0].Hash(): true,
 		replacementBlocks[1].Hash(): true,
@@ -1225,33 +1185,28 @@ func testReorgSideEvent(t *testing.T) error {
 		chain[1].Hash():             true,
 		chain[2].Hash():             true,
 	}
+	if !tieWon {
+		expectedSideHashes[replacementBlocks[2].Hash()] = true
+	}
 
-	i := 0
-
-	const timeoutDura = 10 * time.Second
-	timeout := time.NewTimer(timeoutDura)
-done:
-	for {
+	// reorg sends the dropped blocks from a goroutine, so arrival order is not fixed.
+	timeout := time.After(10 * time.Second)
+	for len(expectedSideHashes) > 0 {
 		select {
 		case ev := <-chainSideCh:
-			block := ev.Block
-			if _, ok := expectedSideHashes[block.Hash()]; !ok {
-				return fmt.Errorf("%d: didn't expect %x to be in side chain", i, block.Hash())
+			if !expectedSideHashes[ev.Block.Hash()] {
+				t.Fatalf("didn't expect %x to be in side chain (tieWon=%v)", ev.Block.Hash(), tieWon)
 			}
-			i++
-
-			if i == len(expectedSideHashes) {
-				timeout.Stop()
-
-				break done
-			}
-			timeout.Reset(timeoutDura)
-
-		case <-timeout.C:
-			return errors.New("Timeout. Possibly not all blocks were triggered for sideevent")
+			delete(expectedSideHashes, ev.Block.Hash())
+		case <-timeout:
+			t.Fatalf("timeout: %d side events missing (tieWon=%v)", len(expectedSideHashes), tieWon)
 		}
 	}
-	return nil
+	select {
+	case ev := <-chainSideCh:
+		t.Fatalf("unexpected extra side event %x (tieWon=%v)", ev.Block.Hash(), tieWon)
+	case <-time.After(100 * time.Millisecond):
+	}
 }
 
 // Tests if the canonical block can be fetched from the database during chain insertion.
