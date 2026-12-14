@@ -110,8 +110,6 @@ type StateDB struct {
 	validRevisions []revision
 	nextRevisionId int
 
-	prefetching bool
-
 	// Measurements gathered during execution for debugging purposes
 	AccountReads         time.Duration
 	AccountHashes        time.Duration
@@ -169,9 +167,6 @@ func New(root common.Hash, db Database, snaps *snapshot.Tree, opts *statedb.Trie
 			sdb.snapAccounts = make(map[common.Hash][]byte)
 			sdb.snapStorage = make(map[common.Hash]map[common.Hash][]byte)
 		}
-	}
-	if opts != nil && opts.Prefetching {
-		sdb.prefetching = true
 	}
 	return sdb, nil
 }

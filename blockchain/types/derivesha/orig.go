@@ -32,7 +32,7 @@ import (
 type DeriveShaOrig struct{}
 
 func (d DeriveShaOrig) DeriveSha(list types.DerivableList) common.Hash {
-	trie := statedb.NewStackTrie(nil)
+	trie := statedb.NewStackTrie()
 	trie.Reset()
 	var buf []byte
 

@@ -66,13 +66,12 @@ func TestCopyDB_CompletesReturnsNil(t *testing.T) {
 // Used to force copyDB into the error path without depending on a real backend.
 type failingBatch struct{ err error }
 
-func (b *failingBatch) Put(_, _ []byte) error       { return b.err }
-func (b *failingBatch) Delete(_ []byte) error       { return nil }
-func (b *failingBatch) ValueSize() int              { return 0 }
-func (b *failingBatch) Write() error                { return nil }
-func (b *failingBatch) Reset()                      {}
-func (b *failingBatch) Release()                    {}
-func (b *failingBatch) Replay(KeyValueWriter) error { return nil }
+func (b *failingBatch) Put(_, _ []byte) error { return b.err }
+func (b *failingBatch) Delete(_ []byte) error { return nil }
+func (b *failingBatch) ValueSize() int        { return 0 }
+func (b *failingBatch) Write() error          { return nil }
+func (b *failingBatch) Reset()                {}
+func (b *failingBatch) Release()              {}
 
 // failingBatchDB wraps a Database but returns a failingBatch from NewBatch.
 type failingBatchDB struct {

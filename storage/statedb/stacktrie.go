@@ -26,7 +26,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/gob"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -34,21 +33,16 @@ import (
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/rlp"
-	"github.com/kaiachain/kaia/storage/database"
 )
-
-var ErrCommitDisabled = errors.New("no database for committing")
 
 var stPool = sync.Pool{
 	New: func() interface{} {
-		return NewStackTrie(nil)
+		return NewStackTrie()
 	},
 }
 
-func stackTrieFromPool(db database.DBManager) *StackTrie {
-	st := stPool.Get().(*StackTrie)
-	st.db = db
-	return st
+func stackTrieFromPool() *StackTrie {
+	return stPool.Get().(*StackTrie)
 }
 
 func returnToPool(st *StackTrie) {
@@ -60,31 +54,25 @@ func returnToPool(st *StackTrie) {
 // in order. Once it determines that a subtree will no longer be inserted
 // into, it will hash it and free up the memory it uses.
 type StackTrie struct {
-	nodeType  uint8              // node type (as in branch, ext, leaf)
-	val       []byte             // value contained by this node if it's a leaf
-	key       []byte             // key chunk covered by this (full|ext) node
-	keyOffset int                // offset of the key chunk inside a full key
-	children  [16]*StackTrie     // list of children (for fullnodes and exts)
-	db        database.DBManager // Pointer to the commit db, can be nil
+	nodeType  uint8          // node type (as in branch, ext, leaf)
+	val       []byte         // value contained by this node if it's a leaf
+	key       []byte         // key chunk covered by this (full|ext) node
+	keyOffset int            // offset of the key chunk inside a full key
+	children  [16]*StackTrie // list of children (for fullnodes and exts)
 }
 
 // NewStackTrie allocates and initializes an empty trie.
-func NewStackTrie(db database.DBManager) *StackTrie {
+func NewStackTrie() *StackTrie {
 	return &StackTrie{
 		nodeType: emptyNode,
-		db:       db,
 	}
 }
 
-// NewFromBinary initialises a serialized stacktrie with the given db.
-func NewFromBinary(data []byte, db database.DBManager) (*StackTrie, error) {
+// NewFromBinary initialises a serialized stacktrie.
+func NewFromBinary(data []byte) (*StackTrie, error) {
 	var st StackTrie
 	if err := st.UnmarshalBinary(data); err != nil {
 		return nil, err
-	}
-	// If a database is used, we need to recursively add it to every child
-	if db != nil {
-		st.setDb(db)
 	}
 	return &st, nil
 }
@@ -157,17 +145,8 @@ func (st *StackTrie) unmarshalBinary(r io.Reader) error {
 	return nil
 }
 
-func (st *StackTrie) setDb(db database.DBManager) {
-	st.db = db
-	for _, child := range st.children {
-		if child != nil {
-			child.setDb(db)
-		}
-	}
-}
-
-func newLeaf(ko int, key, val []byte, db database.DBManager) *StackTrie {
-	st := stackTrieFromPool(db)
+func newLeaf(ko int, key, val []byte) *StackTrie {
+	st := stackTrieFromPool()
 	st.nodeType = leafNode
 	st.keyOffset = ko
 	st.key = append(st.key, key[ko:]...)
@@ -175,8 +154,8 @@ func newLeaf(ko int, key, val []byte, db database.DBManager) *StackTrie {
 	return st
 }
 
-func newExt(ko int, key []byte, child *StackTrie, db database.DBManager) *StackTrie {
-	st := stackTrieFromPool(db)
+func newExt(ko int, key []byte, child *StackTrie) *StackTrie {
+	st := stackTrieFromPool()
 	st.nodeType = extNode
 	st.keyOffset = ko
 	st.key = append(st.key, key[ko:]...)
@@ -210,7 +189,6 @@ func (st *StackTrie) Update(key, value []byte) {
 }
 
 func (st *StackTrie) Reset() {
-	st.db = nil
 	st.key = st.key[:0]
 	st.val = nil
 	for i := range st.children {
@@ -247,7 +225,7 @@ func (st *StackTrie) insert(key, value []byte) {
 		}
 		// Add new child
 		if st.children[idx] == nil {
-			st.children[idx] = stackTrieFromPool(st.db)
+			st.children[idx] = stackTrieFromPool()
 			st.children[idx].keyOffset = st.keyOffset + 1
 		}
 		st.children[idx].insert(key, value)
@@ -272,7 +250,7 @@ func (st *StackTrie) insert(key, value []byte) {
 		// node directly.
 		var n *StackTrie
 		if diffidx < len(st.key)-1 {
-			n = newExt(diffidx+1, st.key, st.children[0], st.db)
+			n = newExt(diffidx+1, st.key, st.children[0])
 		} else {
 			// Break on the last byte, no need to insert
 			// an extension node: reuse the current node
@@ -292,13 +270,13 @@ func (st *StackTrie) insert(key, value []byte) {
 			// the common prefix is at least one byte
 			// long, insert a new intermediate branch
 			// node.
-			st.children[0] = stackTrieFromPool(st.db)
+			st.children[0] = stackTrieFromPool()
 			st.children[0].nodeType = branchNode
 			st.children[0].keyOffset = st.keyOffset + diffidx
 			p = st.children[0]
 		}
 		// Create a leaf for the inserted part
-		o := newLeaf(st.keyOffset+diffidx+1, key, value, st.db)
+		o := newLeaf(st.keyOffset+diffidx+1, key, value)
 
 		// Insert both child leaves where they belong:
 		origIdx := st.key[diffidx]
@@ -334,7 +312,7 @@ func (st *StackTrie) insert(key, value []byte) {
 			// Convert current node into an ext,
 			// and insert a child branch node.
 			st.nodeType = extNode
-			st.children[0] = NewStackTrie(st.db)
+			st.children[0] = NewStackTrie()
 			st.children[0].nodeType = branchNode
 			st.children[0].keyOffset = st.keyOffset + diffidx
 			p = st.children[0]
@@ -345,11 +323,11 @@ func (st *StackTrie) insert(key, value []byte) {
 		// The child leave will be hashed directly in order to
 		// free up some memory.
 		origIdx := st.key[diffidx]
-		p.children[origIdx] = newLeaf(diffidx+1, st.key, st.val, st.db)
+		p.children[origIdx] = newLeaf(diffidx+1, st.key, st.val)
 		p.children[origIdx].hash()
 
 		newIdx := key[diffidx+st.keyOffset]
-		p.children[newIdx] = newLeaf(p.keyOffset+1, key, value, st.db)
+		p.children[newIdx] = newLeaf(p.keyOffset+1, key, value)
 
 		// Finally, cut off the key part that has been passed
 		// over to the children.
@@ -466,9 +444,6 @@ func (st *StackTrie) hash() {
 	h.sha.Reset()
 	h.sha.Write(h.tmp)
 	h.sha.Read(st.val)
-	if st.db != nil {
-		st.db.WriteTrieNode(common.BytesToExtHash(st.val), h.tmp)
-	}
 }
 
 // Hash returns the hash of the current node
@@ -487,32 +462,4 @@ func (st *StackTrie) Hash() (h common.Hash) {
 		return common.BytesToHash(ret)
 	}
 	return common.BytesToHash(st.val)
-}
-
-// Commit will firstly hash the entrie trie if it's still not hashed
-// and then commit all nodes to the associated database. Actually most
-// of the trie nodes MAY have been committed already. The main purpose
-// here is to commit the root node.
-//
-// The associated database is expected, otherwise the whole commit
-// functionality should be disabled.
-func (st *StackTrie) Commit() (common.Hash, error) {
-	if st.db == nil {
-		return common.Hash{}, ErrCommitDisabled
-	}
-	st.hash()
-	if len(st.val) != 32 {
-		// If the node's RLP isn't 32 bytes long, the node will not
-		// be hashed (and committed), and instead contain the  rlp-encoding of the
-		// node. For the top level node, we need to force the hashing+commit.
-		ret := make([]byte, 32)
-		h := newHasher(nil)
-		defer returnHasherToPool(h)
-		h.sha.Reset()
-		h.sha.Write(st.val)
-		h.sha.Read(ret)
-		st.db.WriteTrieNode(common.BytesToExtHash(ret), st.val)
-		return common.BytesToHash(ret), nil
-	}
-	return common.BytesToHash(st.val), nil
 }
