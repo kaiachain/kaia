@@ -55,6 +55,7 @@ func NewLevelDBManagerForTest(dbc *DBConfig, levelDBOption *opt.Options) (DBMana
 
 		dbm.dbs[i] = ldb
 	}
+	dbm.initTables()
 
 	return dbm, nil
 }

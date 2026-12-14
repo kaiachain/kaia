@@ -31,6 +31,7 @@ import (
 	"github.com/kaiachain/kaia/networks/p2p/discover"
 	"github.com/kaiachain/kaia/node"
 	"github.com/kaiachain/kaia/params"
+	"github.com/kaiachain/kaia/storage/database"
 	"github.com/pkg/errors"
 )
 
@@ -242,7 +243,7 @@ func (sb *SubBridgeAPI) UnsubscribeBridge(cBridgeAddrOrAlias, pBridgeAddrOrEmpty
 }
 
 func (sb *SubBridgeAPI) ConvertRequestTxHashToHandleTxHash(hash common.Hash) common.Hash {
-	return sb.subBridge.chainDB.ReadHandleTxHashFromRequestTxHash(hash)
+	return readHash(sb.subBridge.chainDB.Table(database.HandleTxHashes), hash.Bytes())
 }
 
 func (sb *SubBridgeAPI) TxPendingCount() int {

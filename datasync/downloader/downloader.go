@@ -264,7 +264,7 @@ func New(mode SyncMode, stateDB database.DBManager, stateBloom *statedb.SyncBloo
 		SnapSyncer:                snap.NewSyncer(stateDB),
 		stateSyncStart:            make(chan *stateSync),
 		syncStatsState: stateSyncStats{
-			processed: stateDB.ReadFastTrieProgress(),
+			processed: readFastTrieProgress(stateDB.Table(database.FastTrieProgress)),
 		},
 		trackStateReq: make(chan *stateReq),
 	}

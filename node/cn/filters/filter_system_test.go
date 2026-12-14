@@ -25,7 +25,6 @@ package filters
 import (
 	"context"
 	"math/big"
-	"math/rand"
 	"reflect"
 	"runtime"
 	"strings"
@@ -162,13 +161,8 @@ func (b *testBackend) ServiceFilter(ctx context.Context, session *bloombits.Matc
 			case request := <-requests:
 				task := <-request
 
+				// No bloom bits are indexed in these tests, so every section is delivered empty.
 				task.Bitsets = make([][]byte, len(task.Sections))
-				for i, section := range task.Sections {
-					if rand.Int()%4 != 0 { // Handle occasional missing deliveries
-						head := b.db.ReadCanonicalHash((section+1)*params.BloomBitsBlocks - 1)
-						task.Bitsets[i], _ = b.db.ReadBloomBits(database.BloomBitsKey(task.Bit, section, head))
-					}
-				}
 				request <- task
 			}
 		}
