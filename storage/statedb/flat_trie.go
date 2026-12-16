@@ -106,11 +106,6 @@ func (t *FlatAccountTrie) NodeIterator(start []byte) NodeIterator {
 	return &FlatNodeIterator{dit: dit}
 }
 
-func (t *FlatAccountTrie) Prove(key []byte, fromLevel uint, proofDb database.DBManager) error {
-	logger.Error("FlatAccountTrie.Prove is not implemented")
-	return errors.New("not implemented")
-}
-
 type FlatStorageTrie struct {
 	dm *kaiatrie.DomainsManager
 	dt *kaiatrie.DeferredStorageTrie
@@ -189,11 +184,6 @@ func (t *FlatStorageTrie) NodeIterator(start []byte) NodeIterator {
 		return &EmptyNodeIterator{}
 	}
 	return &FlatNodeIterator{dit: dit, isStorage: true}
-}
-
-func (t *FlatStorageTrie) Prove(key []byte, fromLevel uint, proofDb database.DBManager) error {
-	logger.Error("FlatStorageTrie.Prove is not implemented")
-	return errors.New("not implemented")
 }
 
 type EmptyNodeIterator struct{}

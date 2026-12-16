@@ -612,26 +612,6 @@ func (b *batch) Release() {
 	// do nothing
 }
 
-// Replay replays the batch contents.
-func (b *batch) Replay(w KeyValueWriter) error {
-	reader := b.b.Reader()
-	for {
-		kind, k, v, ok, err := reader.Next()
-		if !ok || err != nil {
-			break
-		}
-
-		if kind == pebble.InternalKeyKindSet {
-			w.Put(k, v)
-		} else if kind == pebble.InternalKeyKindDelete {
-			w.Delete(k)
-		} else {
-			return fmt.Errorf("unhandled operation, keytype: %v", kind)
-		}
-	}
-	return nil
-}
-
 // pebbleIterator is a wrapper of underlying iterator in storage engine.
 // The purpose of this structure is to implement the missing APIs.
 //

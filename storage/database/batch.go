@@ -42,14 +42,4 @@ type Batch interface {
 
 	// Release deallocate WriteBatch object of RocksDB.
 	Release()
-
-	// Replay replays the Batch contents.
-	Replay(w KeyValueWriter) error
-}
-
-// Batcher wraps the NewBatch method of a backing data store.
-type Batcher interface {
-	// NewBatch creates a write-only database that buffers changes to its host db
-	// until a final write is called.
-	NewBatch() Batch
 }

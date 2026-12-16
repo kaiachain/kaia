@@ -734,16 +734,6 @@ func (stdBatch *stateTrieDBBatch) Release() {
 	}
 }
 
-func (stdBatch *stateTrieDBBatch) Replay(w KeyValueWriter) error {
-	var errResult error
-	for _, batch := range stdBatch.batches {
-		if err := batch.Replay(w); err != nil {
-			errResult = err
-		}
-	}
-	return errResult
-}
-
 func (dbm *databaseManager) getDBDir(dbEntry DBEntryType) string {
 	miscDB := dbm.getDatabase(MiscDB)
 

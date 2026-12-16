@@ -241,7 +241,6 @@ func (b *badgerBatch) ValueSize() int {
 	return b.size
 }
 
-// Replay replays the batch contents.
 func (b *badgerBatch) Reset() {
 	b.txn = b.db.NewTransaction(true)
 	b.size = 0
@@ -249,12 +248,6 @@ func (b *badgerBatch) Reset() {
 
 func (b *badgerBatch) Release() {
 	// nothing to do with badgerBatch
-}
-
-// Replay replays the batch contents.
-func (b *badgerBatch) Replay(w KeyValueWriter) error {
-	logger.CritWithStack("Replay is not implemented in badgerBatch!")
-	return nil
 }
 
 func (bg *badgerDB) Stat(property string) (string, error) {
