@@ -123,8 +123,8 @@ func (c *SpeculativeResultCache) Reserve(hash common.Hash) *speculativeEntry {
 //   - entry completed with an error
 //
 // Pass timeout <= 0 for a non-blocking check: returns the result only if
-// execution already completed. This is the mode used by InsertChain to
-// avoid blocking the chain mutex.
+// execution already completed. InsertChain passes a positive timeout and
+// waits while it holds the chain mutex.
 //
 // A returned result is removed from the cache, whether or not the caller
 // goes on to use it.
