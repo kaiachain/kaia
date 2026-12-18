@@ -33,6 +33,13 @@ import (
 // InsertChain calls on the normal path. This guarantees identical results
 // including FinalizeState effects (block rewards, state root). Do NOT
 // mirror Process() manually; call it directly.
+//
+// The import checks State, UsedGas, Bloom and ReceiptHash against the header.
+// It does not derive Bloom and ReceiptHash again, so nothing checks Receipts
+// and Logs: the import stores and publishes them as given. The producer MUST
+// therefore compute Bloom and ReceiptHash from this same Receipts slice, and
+// MUST NOT change the result, or any receipt or log it points to, after it
+// calls Complete. From that call on the result belongs to the cache.
 type SpeculativeResult struct {
 	State            *state.StateDB
 	Receipts         types.Receipts

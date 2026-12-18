@@ -568,6 +568,8 @@ func (v *BlockValidator) ValidateState(block, parent *types.Block, statedb *stat
 
 // ValidateStateWithCache performs the same checks as ValidateState but reuses
 // the bloom and receipt root that were computed during speculative execution.
+// It trusts cached.Bloom and cached.ReceiptHash: it does not check that they
+// were derived from cached.Receipts. See SpeculativeResult for the contract.
 func (v *BlockValidator) ValidateStateWithCache(block *types.Block, cached *SpeculativeResult) error {
 	return v.validateState(block, cached.Bloom, cached.ReceiptHash, cached.State.IntermediateRoot(true), cached.UsedGas)
 }
