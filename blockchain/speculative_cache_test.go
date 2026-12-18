@@ -40,6 +40,9 @@ func TestSpeculativeCache_ReserveThenGet(t *testing.T) {
 	got := cache.TryGet(hash, time.Second)
 	require.NotNil(t, got)
 	assert.Equal(t, uint64(42), got.UsedGas)
+	// Retrieval alone is not a hit: the caller counts it after validation.
+	assert.Equal(t, uint64(0), cache.Hits())
+	cache.markHit()
 	assert.Equal(t, uint64(1), cache.Hits())
 }
 
@@ -187,7 +190,6 @@ func TestSpeculativeCache_HitClearsEntry(t *testing.T) {
 	// Second get misses because TryGet cleared the consumed entry.
 	got2 := cache.TryGet(hash, time.Second)
 	assert.Nil(t, got2)
-	assert.Equal(t, uint64(1), cache.Hits())
 }
 
 // A rewind must leave no speculative result behind, whether the result was

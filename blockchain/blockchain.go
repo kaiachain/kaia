@@ -2151,6 +2151,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 				internalTxTraces = cached.InternalTxTraces
 				procStats = cached.ProcessStats
 				cacheHit = true
+				bc.specCache.markHit()
 			} else {
 				logger.Warn("Speculative cache hit but validation failed, falling back to sync execution",
 					"number", block.NumberU64(), "hash", block.Hash(), "err", err)

@@ -114,7 +114,9 @@ func (c *SpeculativeResultCache) Reserve(hash common.Hash) *speculativeEntry {
 
 // TryGet attempts to retrieve a cached result for the given block hash.
 //
-// Returns non-nil on cache hit. Returns nil on:
+// Returns non-nil if a completed result is cached for the hash. The caller
+// must validate the result against the block before using it, and count it
+// with markHit only then. Returns nil on:
 //   - no entry exists
 //   - hash mismatch (entry is for a different block)
 //   - entry is in-flight and does not complete within timeout
@@ -124,7 +126,8 @@ func (c *SpeculativeResultCache) Reserve(hash common.Hash) *speculativeEntry {
 // execution already completed. This is the mode used by InsertChain to
 // avoid blocking the chain mutex.
 //
-// On a successful hit, the entry is automatically cleared to free memory.
+// A returned result is removed from the cache, whether or not the caller
+// goes on to use it.
 func (c *SpeculativeResultCache) TryGet(hash common.Hash, timeout time.Duration) *SpeculativeResult {
 	c.mu.Lock()
 	e := c.entry
@@ -159,7 +162,6 @@ func (c *SpeculativeResultCache) TryGet(hash common.Hash, timeout time.Duration)
 	if c.entry == e {
 		c.entry = nil
 	}
-	c.hits++
 	c.mu.Unlock()
 
 	return e.result
@@ -172,7 +174,17 @@ func (c *SpeculativeResultCache) Clear() {
 	c.entry = nil
 }
 
-// Hits returns the total number of successful cache hits.
+// markHit counts a cached result that passed validation and replaced the
+// execution of its block.
+func (c *SpeculativeResultCache) markHit() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hits++
+}
+
+// Hits returns the number of cached results that InsertChain validated and
+// used in place of executing the block. A result that TryGet returned but
+// that failed validation is not a hit.
 func (c *SpeculativeResultCache) Hits() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
