@@ -14,7 +14,10 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the Kaia library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package kaiabft implements a BFT consensus engine.
+// Package kaiabft implements a BFT consensus engine with speculative execution.
+//
+// Validators other than the proposer execute the proposal in the background
+// and put the result in a cache. InsertChain uses it to skip re-execution.
 //
 // The engine is not ready for use: after the Permissionless fork it refuses every
 // round above zero, because it does not implement recovery with prepared
@@ -740,10 +743,9 @@ func (b *backend) committedSealPreimage(view *bft.View, digest common.Hash) []by
 // Speculative execution
 // ---------------------------------------------------------------------------
 
-// startSpeculativeExecution validates the proposed block in a background
-// goroutine and populates the speculative cache so InsertChain can skip
-// re-execution. Cancels any prior in-flight execution. Caller (the machine)
-// owns the decision of when to trigger; this method owns the execution.
+// startSpeculativeExecution executes the proposed block in a goroutine and puts
+// the result in the speculative cache, so that InsertChain does not execute the
+// block again. It cancels the previous execution.
 func (b *backend) startSpeculativeExecution(proposal bft.Proposal) {
 	block, ok := proposal.(*types.Block)
 	if !ok || b.specCache == nil || b.executor == nil {
@@ -805,9 +807,8 @@ func (b *backend) startSpeculativeExecution(proposal bft.Proposal) {
 			return
 		}
 
-		// Pre-compute bloom + receipt hash so InsertChain can validate the
-		// header without re-deriving them; both are O(n) over receipts and
-		// dominate ValidateState time.
+		// InsertChain compares these with the header and does not derive them
+		// again.
 		bloom := types.CreateBloom(result.Receipts)
 		receiptHash := types.DeriveReceiptsRoot(result.Receipts, block.Number())
 
@@ -831,8 +832,8 @@ func (b *backend) startSpeculativeExecution(proposal bft.Proposal) {
 	}()
 }
 
-// cancelSpeculativeExecution signals any in-flight speculative execution to
-// abort. Safe to call when nothing is running.
+// cancelSpeculativeExecution stops a speculative execution that has not reached
+// ProcessBlock yet. One that has continues to its end.
 func (b *backend) cancelSpeculativeExecution() {
 	b.specMu.Lock()
 	defer b.specMu.Unlock()

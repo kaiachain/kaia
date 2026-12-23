@@ -40,7 +40,7 @@ If a future hardfork requires changing the live consensus runtime, this is the l
   - Starts the active consensus runtime with the chain reader, head callbacks, and execution bridge.
 - `Stop()`
   - Stops the active consensus runtime.
-- `SubmitTransactions(txs, state, header, mux, onPrepared)`
+- `SubmitTransactions(txs, state, header, mux)`
   - Hands the current execution work to the consensus engine and returns a channel for the finalized result.
 - `APIs(chain)`
   - Returns the RPC APIs exposed by the concrete engine.
@@ -135,9 +135,9 @@ This sealer is responsible for:
 
 ## Current implementation
 
-Although the package name is generic, the current implementation is Istanbul-specific.
+`NewEngine` returns the engine that `opts.EngineType` names. `NewSealer` is Istanbul-specific, and both engines use its header format.
 
-- `NewEngine` returns `consensus/istanbul/backend`
+- `NewEngine` returns `consensus/kaiabft` for `KaiaBFT`, and `consensus/istanbul/backend` for any other value. No node configuration sets `KaiaBFT` yet.
 - `NewSealer` is backed by `istanbul.NewSealerImpl`
 
 This arrangement keeps the concrete implementation behind a narrow public surface. If Kaia later changes the concrete BFT engine or introduces fork-dependent selection logic, the rest of the codebase does not need to change its import surface.

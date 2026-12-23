@@ -2129,7 +2129,8 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 		// --- Speculative cache fast path ---
 		// If the consensus engine speculatively executed this block during
 		// pre-prepare handling, use the cached result to skip Process().
-		// ValidateState always runs regardless of path.
+		// ValidateStateWithCache checks the result against the header first. If
+		// it refuses the result, the block is executed below.
 		var (
 			stateDB          *state.StateDB
 			receipts         types.Receipts

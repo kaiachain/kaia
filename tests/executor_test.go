@@ -82,7 +82,7 @@ func TestDefaultExecutor_Clone(t *testing.T) {
 
 // TestProcessBlock_MatchesInsertChain is the single canonical test for
 // speculative execution correctness. It asserts that the speculative pipeline
-// (ProcessBlock + FinalizeState) produces identical state root, receipt
+// (ProcessBlock, which finalizes) produces identical state root, receipt
 // root, bloom, and gas-used as the proposer's MineABlock AND that InsertChain
 // accepts the same block (confirming StateProcessor.Process also agrees).
 func TestProcessBlock_MatchesInsertChain(t *testing.T) {
@@ -208,7 +208,7 @@ func TestInsertChain_SpeculativeCacheHit(t *testing.T) {
 	require.NoError(t, err)
 
 	// --- 2. Speculatively execute (validator path) ---
-	// Uses the same ProcessBlock workflow that KBFT-2 will use.
+	// Uses the same ProcessBlock workflow as the kaiabft engine.
 	// ProcessBlock delegates to Process() internally.
 	parent := bcdata.bc.CurrentBlock()
 	parentState, err := bcdata.bc.PrunableStateAt(parent.Root(), parent.NumberU64())
@@ -422,7 +422,7 @@ func TestInsertChain_SpeculativeCacheTimeout(t *testing.T) {
 
 // TestKaiaBFT_SpeculativeExecution_ClonePath verifies that the kaiabft
 // speculative execution path (Clone → ResetWithState → ProcessBlock →
-// FinalizeState → populate cache) produces results that pass InsertChain's
+// populate cache) produces results that pass InsertChain's
 // ValidateState, matching the proposer's block exactly.
 func TestKaiaBFT_SpeculativeExecution_ClonePath(t *testing.T) {
 	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
