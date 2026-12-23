@@ -118,7 +118,7 @@ func newMachine(b *backend) *machine {
 		b:               b,
 		backlogs:        make(map[common.Address]*prque.Prque),
 		roundChangeSets: make(map[uint64]*messageSet),
-		metrics:         bft.NewCoreMetrics("consensus/istanbul/core"),
+		metrics:         b.metrics,
 	}
 }
 
@@ -646,11 +646,6 @@ func (m *machine) startNewRound(round *big.Int) {
 		m.metrics.CommitteeSize.Update(cs)
 	}
 	m.metrics.CurrentRound.Update(m.round.Int64())
-	if m.isHashLocked() {
-		m.metrics.HashLock.Update(1)
-	} else {
-		m.metrics.HashLock.Update(0)
-	}
 
 	if roundChange && m.isHashLocked() {
 		// Keep the locked preprepare and proposal.
@@ -661,6 +656,11 @@ func (m *machine) startNewRound(round *big.Int) {
 	} else {
 		m.preprepare = nil
 		m.lockedHash = common.Hash{}
+	}
+	if m.isHashLocked() {
+		m.metrics.HashLock.Update(1)
+	} else {
+		m.metrics.HashLock.Update(0)
 	}
 	m.prepares = newMessageSet(qualified)
 	m.commits = newMessageSet(qualified)

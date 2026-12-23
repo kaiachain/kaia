@@ -95,6 +95,7 @@ func New(opts *Opts) consensus.Engine {
 		recentMessages: recentMessages,
 		knownMessages:  knownMessages,
 		chainInitCh:    make(chan struct{}),
+		metrics:        bft.NewCoreMetrics("consensus/istanbul/core"),
 	}
 	b.currentView.Store(&bft.View{Sequence: big.NewInt(0), Round: big.NewInt(0)})
 	return b
@@ -113,7 +114,9 @@ type backend struct {
 	executor consensus.Executor
 	eventMux *event.TypeMux
 
-	// Core state machine
+	// Core state machine. The metrics outlive it: a restart creates a new
+	// machine, and a name can be registered only once.
+	metrics     *bft.CoreMetrics
 	machine     *machine
 	coreStarted bool
 	coreMu      sync.RWMutex
