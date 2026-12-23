@@ -32,14 +32,12 @@ func NewEngine(opts *Opts) consensus.Engine {
 		panic("NewEngine receives invalid opts")
 	}
 
-	sealer := istanbul.NewSealerImpl(opts.PrivateKey)
-
 	if opts.EngineType == KaiaBFT {
 		return kaiabft.New(&kaiabft.Opts{
 			Timeout:    opts.IstanbulConfig.Timeout,
 			PrivateKey: opts.PrivateKey,
 			NodeType:   opts.NodeType,
-			Sealer:     sealer,
+			Sealer:     istanbul.NewSealerImpl(opts.PrivateKey),
 		})
 	}
 

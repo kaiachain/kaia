@@ -17,6 +17,7 @@
 package tests
 
 import (
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
@@ -512,6 +513,7 @@ func TestKaiaBFT_EngineFactory(t *testing.T) {
 		NodeType:       common.CONSENSUSNODE,
 	})
 	require.NotNil(t, e1)
+	assert.Contains(t, fmt.Sprintf("%T", e1), "backend.backend")
 	_, isHandler := e1.(consensus.Handler)
 	assert.True(t, isHandler, "istanbul engine should implement Handler")
 
@@ -522,6 +524,7 @@ func TestKaiaBFT_EngineFactory(t *testing.T) {
 		NodeType:       common.CONSENSUSNODE,
 	})
 	require.NotNil(t, e2)
+	assert.Contains(t, fmt.Sprintf("%T", e2), "kaiabft.backend")
 	_, isHandler2 := e2.(consensus.Handler)
 	assert.True(t, isHandler2, "kaiabft engine should implement Handler")
 }
