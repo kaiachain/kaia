@@ -71,9 +71,10 @@ type machine struct {
 	wg         sync.WaitGroup
 
 	// Current round state — only accessed by runLoop
-	sequence *big.Int
-	round    *big.Int
-	state    uint64
+	sequence   *big.Int
+	round      *big.Int
+	state      uint64
+	parentHash common.Hash // parent of the height being decided, fixed for all its rounds
 
 	// Proposal and message tracking
 	preprepare *bft.Preprepare
@@ -277,6 +278,12 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 		return bft.ErrInvalidMessage
 	}
 
+	// The proposal number must equal the view sequence, else the proposal
+	// could be aliased to another height.
+	if !proposalNumberMatchesView(pp) {
+		return bft.ErrInvalidMessage
+	}
+
 	if err := m.checkMessage(bft.MsgPreprepare, pp.View); err != nil {
 		if err == errOldMessage {
 			// If this node already stored the block, send its proposer a COMMIT, so
@@ -300,6 +307,12 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 
 	if m.proposer != src {
 		return errNotFromProposer
+	}
+	// A proposal for this view was already accepted, or the view has moved past
+	// accepting one. Another PRE-PREPARE is a duplicate or an equivocation, so
+	// it is neither verified nor relayed, and it cannot start a round change.
+	if m.state != stateAcceptRequest {
+		return errIgnored
 	}
 
 	if duration, err := m.b.verify(pp.Proposal); err != nil {
@@ -433,13 +446,22 @@ func (m *machine) handleCommit(msg *wireMessage, src common.Address) error {
 	return nil
 }
 
-func (m *machine) handleRoundChange(msg *wireMessage, _ common.Address) error {
+func (m *machine) handleRoundChange(msg *wireMessage, src common.Address) error {
 	var rc *bft.Subject
 	if err := msg.Decode(&rc); err != nil {
 		return bft.ErrInvalidMessage
 	}
 	if err := m.checkMessage(bft.MsgRoundChange, rc.View); err != nil {
 		return err
+	}
+	// A ROUND CHANGE carries the parent of its height. Do not count a vote of
+	// a node that builds on another block.
+	if rc.PrevHash != m.parentHash {
+		return errInconsistentSubject
+	}
+	// The thresholds are computed from the committee, so only its members count.
+	if !m.committee.Contains(src) {
+		return errNotFromCommittee
 	}
 
 	cv := m.currentView()
@@ -582,6 +604,7 @@ func (m *machine) startNewRound(round *big.Int) {
 	// Reset round state.
 	m.sequence = newView.Sequence
 	m.round = newView.Round
+	m.parentHash = lastProposal.Hash()
 	m.qualified = qualified
 	m.committee = committeeSet
 	m.proposer = proposer
@@ -678,6 +701,9 @@ func (m *machine) sendPreprepare(request *bft.Request) {
 	if m.sequence.Cmp(request.Proposal.Number()) != 0 || !m.isProposer() {
 		return
 	}
+	if m.isHashLocked() && request.Proposal.Hash() != m.lockedHash {
+		return
+	}
 	curView := m.currentView()
 	encoded, err := bft.Encode(&bft.Preprepare{View: curView, Proposal: request.Proposal})
 	if err != nil {
@@ -761,12 +787,12 @@ func (m *machine) sendRoundChange(round *big.Int) {
 		Sequence: new(big.Int).Set(cv.Sequence),
 	})
 
-	lastProposal, _ := m.b.lastProposal()
-	cv = m.currentView()
+	// The chain head may already have moved on to the block of this height, so
+	// use the parent that was recorded when the height started.
 	rc := &bft.Subject{
-		View:     cv,
+		View:     m.currentView(),
 		Digest:   common.Hash{},
-		PrevHash: lastProposal.Hash(),
+		PrevHash: m.parentHash,
 	}
 	payload, err := bft.Encode(rc)
 	if err != nil {
@@ -872,6 +898,16 @@ func (m *machine) proposal() bft.Proposal {
 	return nil
 }
 
+// proposalNumberMatchesView reports whether the proposal's block number equals
+// the view sequence.
+func proposalNumberMatchesView(pp *bft.Preprepare) bool {
+	if pp == nil || pp.Proposal == nil || pp.Proposal.Number() == nil ||
+		pp.View == nil || pp.View.Sequence == nil {
+		return false
+	}
+	return pp.Proposal.Number().Cmp(pp.View.Sequence) == 0
+}
+
 func (m *machine) acceptPreprepare(pp *bft.Preprepare) {
 	m.consensusTimestamp = time.Now()
 	m.preprepare = pp
@@ -924,15 +960,13 @@ func (m *machine) checkMessage(msgCode uint64, view *bft.View) error {
 	if view == nil || view.Sequence == nil || view.Round == nil {
 		return bft.ErrInvalidMessage
 	}
+	// The round is used as a uint64 everywhere below, whatever the message code.
+	if !view.Round.IsUint64() {
+		return bft.ErrInvalidMessage
+	}
 	cv := m.currentView()
 
 	if msgCode == bft.MsgRoundChange {
-		// Round-change buckets are keyed by uint64 round in roundChangeSets;
-		// reject out-of-range rounds early to avoid truncation collisions and to
-		// match istanbul's checkMessage (mixed-engine wire compatibility).
-		if !view.Round.IsUint64() {
-			return bft.ErrInvalidMessage
-		}
 		if view.Sequence.Cmp(cv.Sequence) > 0 {
 			return errFutureMessage
 		}
@@ -983,6 +1017,9 @@ func (m *machine) getRoundCommitteeState(seq, r uint64) (
 	fNum int,
 	err error,
 ) {
+	if m.b.valsetModule == nil || m.b.govModule == nil {
+		return nil, nil, common.Address{}, 0, 0, 0, errNoModule
+	}
 	council, err := m.b.valsetModule.GetCouncil(seq)
 	if err != nil {
 		return qualified, committeeSet, proposer, committeeSize, requiredMsgCnt, fNum, err
@@ -1003,7 +1040,9 @@ func (m *machine) getRoundCommitteeState(seq, r uint64) (
 	}
 
 	committeeSet = valset.NewAddressSet(committeeAddrs)
-	committeeSize = m.b.govModule.GetParamSet(seq).CommitteeSize
+	// Use the size of the selected committee. After the Permissionless fork the
+	// governance CommitteeSize does not limit it.
+	committeeSize = uint64(committeeSet.Len())
 
 	qLen := qualified.Len()
 	requiredMsgCnt = calcQuorumSize(qLen, committeeSize)

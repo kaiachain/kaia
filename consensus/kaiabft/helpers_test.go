@@ -38,6 +38,8 @@ import (
 func TestMain(m *testing.M) {
 	// types.NewBlock derives the tx root through the process-global DeriveSha.
 	blockchain.InitDeriveSha(params.TestChainConfig)
+	// As on a node, the block hash leaves out the round and the committed seals.
+	types.SetHeaderHashFn(istanbul.NewSealerImpl(nil).HeaderHash)
 	os.Exit(m.Run())
 }
 
@@ -49,13 +51,16 @@ type fakeChain struct {
 	cfg     *params.ChainConfig
 	headers map[common.Hash]*types.Header
 	current *types.Block
+
+	badBlocks bool  // HasBadBlock reports every block as bad
+	headerErr error // returned by ValidateProposalHeader
 }
 
 func (c *fakeChain) Config() *params.ChainConfig { return c.cfg }
 
-func (c *fakeChain) HasBadBlock(common.Hash) bool { return false }
+func (c *fakeChain) HasBadBlock(common.Hash) bool { return c.badBlocks }
 
-func (c *fakeChain) ValidateProposalHeader(*types.Header) error { return nil }
+func (c *fakeChain) ValidateProposalHeader(*types.Header) error { return c.headerErr }
 
 func (c *fakeChain) GetHeader(hash common.Hash, _ uint64) *types.Header { return c.headers[hash] }
 
@@ -164,4 +169,23 @@ func recvMessage(t *testing.T, b *backend, msgs <-chan messageEvent) *wireMessag
 func subjectMsg(t *testing.T, code uint64, src common.Address, seq, round int64) *wireMessage {
 	sub := &bft.Subject{View: &bft.View{Sequence: big.NewInt(seq), Round: big.NewInt(round)}}
 	return &wireMessage{Code: code, Msg: mustEncode(t, sub), Address: src}
+}
+
+// newIstanbulBlock returns an empty block whose header has the istanbul extra
+// data, so that a round and seals can be written to it.
+func newIstanbulBlock(t *testing.T, b *backend, number int64, parent common.Hash) *types.Block {
+	header := &types.Header{Number: big.NewInt(number), ParentHash: parent, Time: big.NewInt(0)}
+	require.NoError(t, b.sealer.WriteValidators(header, []common.Address{b.address}))
+	return types.NewBlock(header, nil, nil)
+}
+
+// runMachine runs the event loop of m without starting a round. The returned
+// function stops the loop and waits for it.
+func runMachine(m *machine) (stop func()) {
+	m.events = m.b.eventMux.Subscribe(requestEvent{}, messageEvent{}, backlogEvent{})
+	m.timeoutSub = m.b.eventMux.Subscribe(timeoutEvent{})
+	m.chainHead = m.b.eventMux.Subscribe(chainHeadEvent{})
+	m.wg.Add(1)
+	go m.runLoop()
+	return m.stop
 }
