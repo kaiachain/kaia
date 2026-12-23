@@ -118,7 +118,8 @@ type backend struct {
 	commitCh          chan *types.Result
 	proposedBlockHash common.Hash
 	sealMu            sync.Mutex
-	sealSkippedNum    uint64
+	sealSkippedNum    uint64 // block number that was committed before its Seal started (0 = none)
+	sealNum           uint64 // block number of the Seal waiting on commitCh
 
 	// P2P message caching
 	broadcaster    consensus.Broadcaster
@@ -217,13 +218,17 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 			return
 		}
 
-		if err := b.executor.ResetWithState(statedb, header); err != nil {
+		// Two builds can overlap when a new height starts while the previous
+		// one is still executing. Each build uses its own executor, so that
+		// one cannot finalize with the state or the header of the other.
+		executor := b.executor.Clone()
+		if err := executor.ResetWithState(statedb, header); err != nil {
 			resultCh <- nil
 			return
 		}
 
 		executeStart := time.Now()
-		result, err := b.executor.Execute(txs, mux)
+		result, err := executor.Execute(txs, mux)
 		if err != nil {
 			resultCh <- nil
 			return
@@ -231,7 +236,7 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 		result.ExecuteTime = time.Since(executeStart)
 
 		finalizeStart := time.Now()
-		block, err := b.executor.FinalizeState(result)
+		block, err := executor.FinalizeState(result)
 		if err != nil {
 			resultCh <- nil
 			return
@@ -393,7 +398,7 @@ func (b *backend) seal(block *types.Block) (*types.Block, error) {
 	if commitCh == nil {
 		return nil, nil
 	}
-	defer b.cleanupSealState()
+	defer b.cleanupSealState(commitCh)
 
 	go b.eventMux.Post(requestEvent{Proposal: block})
 
@@ -439,6 +444,8 @@ func (b *backend) updateBlock(block *types.Block) (*types.Block, error) {
 	return block.WithSeal(header), nil
 }
 
+// initSealState returns the channel that a Seal waits on, or nil if the Seal
+// has nothing to wait for.
 func (b *backend) initSealState(number uint64, blockHash common.Hash) chan *types.Result {
 	b.sealMu.Lock()
 	defer b.sealMu.Unlock()
@@ -446,14 +453,29 @@ func (b *backend) initSealState(number uint64, blockHash common.Hash) chan *type
 		b.sealSkippedNum = 0
 		return nil
 	}
+	if b.commitCh != nil {
+		// A Seal for an older block that starts late leaves the current one alone.
+		if number < b.sealNum {
+			return nil
+		}
+		// Release the previous Seal, which waits forever if this node never
+		// commits its block itself.
+		close(b.commitCh)
+	}
+	b.sealNum = number
 	b.proposedBlockHash = blockHash
 	b.commitCh = make(chan *types.Result, 1)
 	return b.commitCh
 }
 
-func (b *backend) cleanupSealState() {
+// cleanupSealState clears the state of the Seal that waited on commitCh, unless
+// a newer Seal has replaced it.
+func (b *backend) cleanupSealState(commitCh chan *types.Result) {
 	b.sealMu.Lock()
 	defer b.sealMu.Unlock()
+	if b.commitCh != nil && b.commitCh != commitCh {
+		return
+	}
 	b.proposedBlockHash = common.Hash{}
 	b.commitCh = nil
 }
@@ -558,10 +580,14 @@ func (b *backend) commit(proposal bft.Proposal, seals [][]byte) error {
 		b.sealMu.Unlock()
 		return nil
 	}
+	// Release the waiting Seal. A Seal for this block that has not started yet
+	// returns at once.
+	number := proposal.Number().Uint64()
 	if b.commitCh != nil {
 		b.commitCh <- nil
-	} else {
-		b.sealSkippedNum = proposal.Number().Uint64()
+	}
+	if b.commitCh == nil || number > b.sealNum {
+		b.sealSkippedNum = number
 	}
 	b.sealMu.Unlock()
 

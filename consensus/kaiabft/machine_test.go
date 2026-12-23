@@ -90,6 +90,49 @@ func TestSendPreprepareRespectsLock(t *testing.T) {
 	require.Equal(t, m.lockedHash, pp.Proposal.Hash())
 }
 
+// A block built for a later height does not replace the pending request of the
+// current height, which a later round of this height may still propose.
+func TestFutureRequestKeepsPendingRequest(t *testing.T) {
+	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: newEmptyBlock(9, common.Hash{1})})
+	m := newTestMachine(b, 10, 0, nil, []common.Address{b.address})
+	current := newIstanbulBlock(t, b, 10, common.Hash{1})
+	require.NoError(t, m.handleRequest(&bft.Request{Proposal: current}))
+
+	stop := runMachine(m)
+	b.eventMux.Post(requestEvent{Proposal: newIstanbulBlock(t, b, 11, common.Hash{2})})
+	stop()
+	require.Equal(t, current.Hash(), m.pendingRequest.Proposal.Hash())
+}
+
+// The proposer of a new round proposes its pending request.
+func TestNewRoundProposesPendingRequest(t *testing.T) {
+	parent := newEmptyBlock(0, common.Hash{})
+	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: parent})
+	validators := []common.Address{b.address}
+	valsetModule := valset_mock.NewMockValsetModule(gomock.NewController(t))
+	valsetModule.EXPECT().GetCouncil(uint64(1)).Return(validators, nil)
+	valsetModule.EXPECT().GetDemotedValidators(uint64(1)).Return(nil, nil)
+	valsetModule.EXPECT().GetCommittee(uint64(1), uint64(1)).Return(validators, nil)
+	valsetModule.EXPECT().GetProposer(uint64(1), uint64(1)).Return(b.address, nil)
+	b.RegisterKaiaxModules(gov_mock.NewMockGovModule(gomock.NewController(t)), valsetModule)
+	m := newTestMachine(b, 1, 0, nil, validators)
+	m.pendingRequest = &bft.Request{Proposal: newIstanbulBlock(t, b, 1, parent.Hash())}
+	requests := b.eventMux.Subscribe(requestEvent{})
+	defer requests.Unsubscribe()
+	msgs, unsubscribe := captureMessages(b)
+	defer unsubscribe()
+
+	m.startNewRound(common.Big1)
+	defer m.stopTimer()
+	require.EqualValues(t, bft.MsgPreprepare, recvMessage(t, b, msgs).Code)
+	expectNoMessage(t, msgs)
+	select {
+	case <-requests.Chan():
+		t.Fatal("unexpected request event")
+	default:
+	}
+}
+
 // When the round timer fires, the event loop sends a ROUND CHANGE for the next
 // round.
 func TestRoundTimeoutSendsRoundChange(t *testing.T) {

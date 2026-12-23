@@ -165,8 +165,8 @@ func (m *machine) runLoop() {
 			}
 			switch e := ev.Data.(type) {
 			case requestEvent:
-				if err := m.handleRequest(&bft.Request{Proposal: e.Proposal}); err == errFutureMessage {
-					m.storePendingRequest(&bft.Request{Proposal: e.Proposal})
+				if err := m.handleRequest(&bft.Request{Proposal: e.Proposal}); err != nil {
+					logger.Debug("Dropped block request", "err", err)
 				}
 			case messageEvent:
 				if err := m.handleMsg(e.Payload); err == nil {
@@ -254,6 +254,9 @@ func (m *machine) handleCheckedMsg(msg *wireMessage, src common.Address) error {
 // PBFT handlers
 // ---------------------------------------------------------------------------
 
+// handleRequest proposes a locally built block. The block is kept for later
+// rounds of the same height. A block for another height is dropped: the worker
+// builds a new one when that height starts.
 func (m *machine) handleRequest(request *bft.Request) error {
 	if request == nil || request.Proposal == nil {
 		return bft.ErrInvalidMessage
@@ -628,7 +631,6 @@ func (m *machine) startNewRound(round *big.Int) {
 	m.waitingForRoundChange = false
 	m.state = stateAcceptRequest
 
-	m.processPendingRequests()
 	m.processBacklog()
 
 	if roundChange && m.isProposer() {
@@ -915,9 +917,6 @@ func (m *machine) acceptPreprepare(pp *bft.Preprepare) {
 
 func (m *machine) setState(s uint64) {
 	m.state = s
-	if s == stateAcceptRequest {
-		m.processPendingRequests()
-	}
 	m.processBacklog()
 }
 
@@ -1200,24 +1199,6 @@ func (m *machine) processBacklog() {
 			go m.b.eventMux.Post(backlogEvent{src: src, msg: msg, Hash: prevHash})
 		}
 	}
-}
-
-func (m *machine) storePendingRequest(request *bft.Request) {
-	// For simplicity, store only one pending request (latest).
-	m.pendingRequest = request
-}
-
-func (m *machine) processPendingRequests() {
-	if m.pendingRequest == nil {
-		return
-	}
-	cmp := m.sequence.Cmp(m.pendingRequest.Proposal.Number())
-	if cmp == 0 {
-		go m.b.eventMux.Post(requestEvent{Proposal: m.pendingRequest.Proposal})
-	} else if cmp > 0 {
-		m.pendingRequest = nil
-	}
-	// If cmp < 0 (future), keep for later.
 }
 
 func toPriority(msgCode uint64, view *bft.View) int64 {
