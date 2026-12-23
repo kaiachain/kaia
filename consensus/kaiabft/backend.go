@@ -14,13 +14,11 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the Kaia library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package kaiabft implements a BFT consensus engine with speculative execution.
+// Package kaiabft implements a BFT consensus engine.
 //
-// KaiaBFT is wire-compatible with Istanbul BFT — they use the same message
-// format, same extra-data layout, and can reach consensus together in a mixed
-// network. The key enhancement is that non-proposer validators speculatively
-// execute the proposed block upon receiving a pre-prepare, populating a cache
-// that InsertChain can use to skip re-execution.
+// The engine is not ready for use: after the Permissionless fork it refuses every
+// round above zero, because it does not implement recovery with prepared
+// certificates.
 package kaiabft
 
 import (
@@ -42,6 +40,7 @@ import (
 	"github.com/kaiachain/kaia/event"
 	"github.com/kaiachain/kaia/kaiax/gov"
 	"github.com/kaiachain/kaia/kaiax/valset"
+	"github.com/kaiachain/kaia/kaiax/vrank"
 	"github.com/kaiachain/kaia/log"
 	"github.com/kaiachain/kaia/networks/p2p"
 	"github.com/kaiachain/kaia/networks/rpc"
@@ -142,6 +141,9 @@ func (b *backend) RegisterKaiaxModules(mGov gov.GovModule, mValset valset.Valset
 	b.govModule = mGov
 }
 
+// RegisterVRankModule does nothing: the engine does not report proposals to VRank.
+func (b *backend) RegisterVRankModule(vrank.VRankModule) {}
+
 func (b *backend) Start(chain consensus.ChainReader, executor consensus.Executor) error {
 	b.coreMu.Lock()
 	defer b.coreMu.Unlock()
@@ -191,7 +193,7 @@ func (b *backend) Stop() error {
 	return nil
 }
 
-func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux, onPrepared func(*consensus.ExecutionResult)) <-chan *consensus.ExecutionResult {
+func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux) <-chan *consensus.ExecutionResult {
 	resultCh := make(chan *consensus.ExecutionResult, 1)
 
 	go func() {
@@ -234,9 +236,14 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 		result.FinalizeTime = time.Since(finalizeStart)
 		result.Block = block
 
-		if onPrepared != nil {
-			onPrepared(result)
-		}
+		// Log block preparation completion (all validators log this, before seal)
+		logger.Info("Prepared new block",
+			"number", result.Block.Number(),
+			"hash", result.Block.Hash(),
+			"txs", len(result.Txs),
+			"elapsed", common.PrettyDuration(result.ExecuteTime+result.FinalizeTime),
+			"executeTime", common.PrettyDuration(result.ExecuteTime),
+			"finalizeTime", common.PrettyDuration(result.FinalizeTime))
 
 		sealStart := time.Now()
 		sealedBlock, err := b.seal(block)
@@ -262,7 +269,7 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 }
 
 func (b *backend) APIs(chain consensus.ChainReader) []rpc.API {
-	return nil // KaiaBFT reuses Istanbul's RPC namespace; no additional APIs.
+	return nil
 }
 
 func (b *backend) PurgeCache() {}
@@ -634,10 +641,15 @@ type newSequenceEvent struct{}
 
 type backlogEvent struct {
 	src  common.Address
-	msg  *bft.Message
+	msg  *wireMessage
 	Hash common.Hash
 }
 
 type timeoutEvent struct {
 	nextView *bft.View
+}
+
+// isPermissionlessAt reports whether the permissionless fork is enabled at num.
+func (b *backend) isPermissionlessAt(num uint64) bool {
+	return b.chain.Config().IsPermissionlessForkEnabled(new(big.Int).SetUint64(num))
 }
