@@ -74,6 +74,31 @@ func (s *KafkaSuite) TearDownTest() {
 	}
 }
 
+func (s *KafkaSuite) setupTopicForPublish(topic string) {
+	s.T().Helper()
+	s.Require().NoError(s.kfk.setupTopic(topic))
+
+	// ListTopics can include a topic before all its partitions have leaders.
+	admin := s.kfk.admin
+	wantPartitions := int(s.kfk.config.Partitions)
+	s.Require().Eventually(func() bool {
+		topics, err := admin.DescribeTopics([]string{topic})
+		if err != nil || len(topics) != 1 || topics[0].Err != sarama.ErrNoError {
+			return false
+		}
+		partitions := topics[0].Partitions
+		if len(partitions) != wantPartitions {
+			return false
+		}
+		for _, p := range partitions {
+			if p.Err != sarama.ErrNoError || p.Leader < 0 {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 100*time.Millisecond, "expected leaders for all %d partitions of %s", wantPartitions, topic)
+}
+
 func (s *KafkaSuite) TestKafka_split() {
 	segmentSizeBytes := 3
 	s.kfk.config.SegmentSizeBytes = segmentSizeBytes
@@ -247,7 +272,7 @@ func (s *KafkaSuite) TestKafka_Publish() {
 	numTests := 10
 	testBytesSize := 100
 
-	s.kfk.CreateTopic(s.topic)
+	s.setupTopicForPublish(s.topic)
 
 	expected := publishRandomData(s.T(), s.kfk, s.topic, numTests, testBytesSize)
 
@@ -278,7 +303,7 @@ func (s *KafkaSuite) TestKafka_Subscribe() {
 	testBytesSize := 100
 
 	topic := "test-subscribe"
-	s.kfk.CreateTopic(topic)
+	s.setupTopicForPublish(topic)
 
 	expected := publishRandomData(s.T(), s.kfk, topic, numTests, testBytesSize)
 
@@ -302,7 +327,7 @@ func (s *KafkaSuite) TestKafka_PubSubWith2Partitions() {
 	defer func() { s.kfk.config.Partitions = DefaultPartitions }()
 
 	topicPartition := "test-2-partition-topic"
-	s.kfk.CreateTopic(topicPartition)
+	s.setupTopicForPublish(topicPartition)
 
 	// publish random data
 	expected := publishRandomData(s.T(), s.kfk, topicPartition, numTests, testBytesSize)
@@ -337,7 +362,7 @@ func (s *KafkaSuite) TestKafka_PubSubWith2DifferentGroups() {
 	testBytesSize := 100
 
 	topic := "test-different-groups"
-	s.kfk.CreateTopic(topic)
+	s.setupTopicForPublish(topic)
 
 	// publish random data
 	expected := publishRandomData(s.T(), s.kfk, topic, numTests, testBytesSize)
@@ -383,7 +408,7 @@ func (s *KafkaSuite) TestKafka_PubSubWithV1Segments() {
 	}
 
 	topic := "test-multi-producer-segments"
-	s.kfk.CreateTopic(topic)
+	s.setupTopicForPublish(topic)
 
 	var expected []*kafkaData
 	{ // produce messages
@@ -429,7 +454,7 @@ func (s *KafkaSuite) TestKafka_PubSubWithSegments() {
 
 	s.kfk.config.SegmentSizeBytes = segmentSize
 	topic := "test-message-segments"
-	s.kfk.CreateTopic(topic)
+	s.setupTopicForPublish(topic)
 
 	// publish random data
 	expected := publishRandomData(s.T(), s.kfk, topic, numTests, testBytesSize)
@@ -447,13 +472,12 @@ func (s *KafkaSuite) TestKafka_PubSubWithSegments() {
 func (s *KafkaSuite) TestKafka_PubSubWithSegements_BufferOverflow() {
 	// create a topic
 	topic := "test-message-segments-buffer-overflow"
-	err := s.kfk.setupTopic(topic)
-	s.NoError(err)
+	s.setupTopicForPublish(topic)
 
 	// insert incomplete message segments
 	for i := range 3 {
 		msg := s.kfk.makeProducerMessage(topic, "test-key-"+strconv.Itoa(i), common.MakeRandomBytes(10), 0, 2)
-		_, _, err = s.kfk.producer.SendMessage(msg)
+		_, _, err := s.kfk.producer.SendMessage(msg)
 		s.NoError(err)
 	}
 
@@ -485,8 +509,7 @@ func (s *KafkaSuite) TestKafka_PubSubWithSegements_BufferOverflow() {
 func (s *KafkaSuite) TestKafka_PubSubWithSegments_ErrCallBack() {
 	// create a topic
 	topic := "test-message-segments-error-callback"
-	err := s.kfk.setupTopic(topic)
-	s.NoError(err)
+	s.setupTopicForPublish(topic)
 
 	_ = publishRandomData(s.T(), s.kfk, topic, 1, 1)
 
@@ -521,12 +544,11 @@ func (s *KafkaSuite) TestKafka_PubSubWithSegments_ErrCallBack() {
 func (s *KafkaSuite) TestKafka_PubSubWithSegments_MessageTimeout() {
 	// create a topic
 	topic := "test-message-segments-expiration"
-	err := s.kfk.setupTopic(topic)
-	s.NoError(err)
+	s.setupTopicForPublish(topic)
 
 	// produce incomplete message
 	msg := s.kfk.makeProducerMessage(topic, "test-key", common.MakeRandomBytes(10), 0, 2)
-	_, _, err = s.kfk.producer.SendMessage(msg)
+	_, _, err := s.kfk.producer.SendMessage(msg)
 	s.NoError(err)
 
 	// setup consumer to handle errors with callback method
