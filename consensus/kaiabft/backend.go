@@ -57,7 +57,10 @@ const (
 )
 
 var (
-	logger = log.NewModuleLogger(log.ConsensusIstanbulBackend)
+	// As in istanbul, the state machine and what it starts log under the core
+	// module, and the engine methods under the backend module (backend.logger).
+	logger        = log.NewModuleLogger(log.ConsensusIstanbulCore)
+	backendLogger = log.NewModuleLogger(log.ConsensusIstanbulBackend)
 
 	errStoppedEngine = errors.New("kaiabft: stopped engine")
 	errStartedEngine = errors.New("kaiabft: started engine")
@@ -86,7 +89,7 @@ func New(opts *Opts) consensus.Engine {
 		sealer:         opts.Sealer,
 		nodetype:       opts.NodeType,
 		eventMux:       new(event.TypeMux),
-		logger:         logger.NewWith(),
+		logger:         backendLogger.NewWith(),
 		commitCh:       make(chan *types.Result, 1),
 		recentMessages: recentMessages,
 		knownMessages:  knownMessages,
@@ -203,7 +206,7 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				logger.Error("SubmitTransactions panic", "err", r)
+				b.logger.Error("SubmitTransactions panic", "err", r)
 				resultCh <- nil
 			}
 		}()
@@ -245,7 +248,7 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 		result.Block = block
 
 		// Log block preparation completion (all validators log this, before seal)
-		logger.Info("Prepared new block",
+		b.logger.Info("Prepared new block",
 			"number", result.Block.Number(),
 			"hash", result.Block.Hash(),
 			"txs", len(result.Txs),
@@ -258,17 +261,17 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 		result.SealTime = time.Since(sealStart)
 
 		if err != nil {
-			logger.Error("Failed to seal block", "err", err, "sealTime", result.SealTime)
+			b.logger.Error("Failed to seal block", "err", err, "sealTime", result.SealTime)
 			resultCh <- nil
 			return
 		}
 		if sealedBlock == nil {
-			logger.Debug("Seal skipped, not the proposer", "number", block.Number(), "sealTime", result.SealTime)
+			b.logger.Debug("Seal skipped, not the proposer", "number", block.Number(), "sealTime", result.SealTime)
 			resultCh <- nil
 			return
 		}
 
-		logger.Info("Successfully sealed new block", "number", sealedBlock.Number(), "hash", sealedBlock.Hash(), "sealTime", result.SealTime)
+		b.logger.Info("Successfully sealed new block", "number", sealedBlock.Number(), "hash", sealedBlock.Hash(), "sealTime", result.SealTime)
 		result.Block = sealedBlock
 		resultCh <- result
 	}()

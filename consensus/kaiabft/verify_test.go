@@ -214,3 +214,39 @@ func TestFutureProposalSchedulesRetry(t *testing.T) {
 		retries.Unsubscribe()
 	}
 }
+
+// pausedChain holds a header check until the test releases it.
+type pausedChain struct {
+	*fakeChain
+	entered, release chan struct{}
+}
+
+func (c *pausedChain) ValidateProposalHeader(*types.Header) error {
+	close(c.entered)
+	<-c.release
+	return consensus.ErrFutureBlock
+}
+
+// A proposal can be under check while the engine stops. The retry it schedules
+// must not outlive the event loop.
+func TestStopLeavesNoTimerBehind(t *testing.T) {
+	chain := &pausedChain{&fakeChain{cfg: legacyConfig()}, make(chan struct{}), make(chan struct{})}
+	b, _ := newTestBackend(t, chain)
+	m := newTestMachine(b, 1, 0, nil, []common.Address{b.address})
+	m.state = stateAcceptRequest
+	m.proposer = b.address
+
+	header := &types.Header{Number: big.NewInt(1), Time: big.NewInt(time.Now().Unix() + 3600)}
+	msg := preprepareMsg(t, 1, 0, m, types.NewBlock(header, nil, nil))
+	stop := runMachine(m)
+	require.NoError(t, b.eventMux.Post(backlogEvent{src: b.address, msg: msg}))
+	<-chain.entered
+
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	// The first subscription to close shows that stop has begun.
+	require.Eventually(t, m.events.Closed, 2*time.Second, time.Millisecond)
+	close(chain.release)
+	<-stopped
+	require.Nil(t, m.futurePreprepareTimer)
+}

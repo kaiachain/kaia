@@ -140,7 +140,6 @@ func (m *machine) start() error {
 }
 
 func (m *machine) stop() {
-	m.stopTimer()
 	m.events.Unsubscribe()
 	m.timeoutSub.Unsubscribe()
 	m.chainHead.Unsubscribe()
@@ -153,6 +152,8 @@ func (m *machine) stop() {
 
 func (m *machine) runLoop() {
 	defer func() {
+		// The loop owns the timers, and its last handler may still set one.
+		m.stopTimer()
 		m.sequence = nil
 		m.wg.Done()
 	}()
@@ -325,6 +326,8 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 				m.b.eventMux.Post(backlogEvent{src: src, msg: msg, Hash: msg.Hash})
 			})
 		} else {
+			logger.Warn("Refused proposal", "err", err, "seq", pp.View.Sequence, "round", pp.View.Round,
+				"hash", pp.Proposal.Hash(), "from", src)
 			m.sendNextRoundChange("handlePreprepare: verification failure")
 		}
 		return err
@@ -819,6 +822,7 @@ func (m *machine) broadcastMsg(msg *wireMessage) {
 		}
 		seal, err := m.b.sign(m.b.committedSealPreimage(sub.View, sub.Digest))
 		if err != nil {
+			logger.Error("Failed to sign committed seal", "msg", msg, "err", err)
 			return
 		}
 		msg.CommittedSeal = seal
@@ -826,15 +830,18 @@ func (m *machine) broadcastMsg(msg *wireMessage) {
 
 	data, err := msg.PayloadNoSigForFork(m.b.isPermissionlessAt)
 	if err != nil {
+		logger.Error("Failed to encode message", "msg", msg, "err", err)
 		return
 	}
 	msg.Signature, err = m.b.sign(data)
 	if err != nil {
+		logger.Error("Failed to sign message", "msg", msg, "err", err)
 		return
 	}
 
 	payload, err := msg.PayloadForFork(m.b.isPermissionlessAt)
 	if err != nil {
+		logger.Error("Failed to encode signed message", "msg", msg, "err", err)
 		return
 	}
 	if err := m.b.broadcast(msg.Hash, payload); err != nil {
