@@ -48,13 +48,14 @@ var stateNames = map[uint64]string{
 }
 
 var (
-	errFutureMessage       = errors.New("future message")
-	errOldMessage          = errors.New("old message")
-	errNotFromProposer     = errors.New("message does not come from proposer")
-	errNotFromCommittee    = errors.New("message does not come from committee")
-	errInconsistentSubject = errors.New("inconsistent subjects")
-	errUnauthorizedAddress = errors.New("unauthorized address")
-	errIgnored             = errors.New("ignored")
+	errFutureMessage        = errors.New("future message")
+	errOldMessage           = errors.New("old message")
+	errNotFromProposer      = errors.New("message does not come from proposer")
+	errNotFromCommittee     = errors.New("message does not come from committee")
+	errInconsistentSubject  = errors.New("inconsistent subjects")
+	errInvalidCommittedSeal = errors.New("invalid committed seal")
+	errUnauthorizedAddress  = errors.New("unauthorized address")
+	errIgnored              = errors.New("ignored")
 )
 
 // machine implements the single-runloop BFT state machine.
@@ -278,11 +279,18 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 
 	if err := m.checkMessage(bft.MsgPreprepare, pp.View); err != nil {
 		if err == errOldMessage {
+			// If this node already stored the block, send its proposer a COMMIT, so
+			// that it can finish the block too. After the Permissionless fork the
+			// seal also signs the round, so answer only for the round that this
+			// node stored.
 			proposer, getErr := m.b.valsetModule.GetProposer(pp.View.Sequence.Uint64(), pp.View.Round.Uint64())
 			if getErr != nil {
 				return getErr
 			}
-			if proposer == src && m.b.hasProposal(pp.Proposal.Hash(), pp.Proposal.Number()) {
+			storedRound, hasProposal := m.b.proposalRound(pp.Proposal.Hash(), pp.Proposal.Number())
+			roundMatches := !m.b.isPermissionlessAt(pp.View.Sequence.Uint64()) ||
+				uint64(storedRound) == pp.View.Round.Uint64()
+			if proposer == src && hasProposal && roundMatches {
 				m.sendCommitForOldBlock(pp.View, pp.Proposal.Hash(), pp.Proposal.ParentHash())
 				return nil
 			}
@@ -385,6 +393,14 @@ func (m *machine) handleCommit(msg *wireMessage, src common.Address) error {
 	}
 	if !m.committee.Contains(src) {
 		return errNotFromCommittee
+	}
+
+	// The seal is copied into the committed block, so it must be the signature of
+	// the sender.
+	committer, err := bft.GetSignatureAddress(m.b.committedSealPreimage(commit.View, commit.Digest), msg.CommittedSeal)
+	if err != nil || committer != src {
+		logger.Warn("Invalid committed seal in commit message", "sender", src, "recovered", committer, "err", err)
+		return errInvalidCommittedSeal
 	}
 
 	m.commits.Add(msg)
@@ -766,12 +782,18 @@ func (m *machine) sendRoundChange(round *big.Int) {
 func (m *machine) broadcastMsg(msg *wireMessage) {
 	msg.Address = m.b.address
 	msg.CommittedSeal = []byte{}
-	if msg.Code == bft.MsgCommit && m.preprepare != nil {
-		var err error
-		msg.CommittedSeal, err = m.b.sealer.MakeCommittedSeal(m.preprepare.Proposal.Header())
+	// Sign the block that the COMMIT names. For sendCommitForOldBlock this is not
+	// the current proposal.
+	if msg.Code == bft.MsgCommit {
+		var sub *bft.Subject
+		if err := msg.Decode(&sub); err != nil {
+			return
+		}
+		seal, err := m.b.sign(m.b.committedSealPreimage(sub.View, sub.Digest))
 		if err != nil {
 			return
 		}
+		msg.CommittedSeal = seal
 	}
 
 	data, err := msg.PayloadNoSigForFork(m.b.isPermissionlessAt)
