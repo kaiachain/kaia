@@ -20,6 +20,7 @@ import (
 	"errors"
 	"math/big"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -418,4 +419,109 @@ func TestSpeculativeCacheWrongResultFallsBackToProcess(t *testing.T) {
 			require.Equal(t, block.ReceiptHash(), types.DeriveReceiptsRoot(receipts, block.Number()))
 		})
 	}
+}
+
+// A cached result without a usable state is not taken: the import executes the
+// block itself.
+func TestSpeculativeCacheUnusableStateFallsBackToProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reason string
+		spoil  func(t *testing.T, chain *BlockChain, result *SpeculativeResult)
+	}{
+		{"no state", "no state", func(_ *testing.T, _ *BlockChain, r *SpeculativeResult) { r.State = nil }},
+		{"state access error", "state access error", func(t *testing.T, chain *BlockChain, r *SpeculativeResult) {
+			// Reading code that is not in the database leaves an error in the
+			// state, but does not change its root.
+			broken := common.HexToAddress("0xc0de0002")
+			parent, err := chain.StateAt(chain.CurrentBlock().Root())
+			require.NoError(t, err)
+			parent.CreateSmartContractAccount(broken, params.CodeFormatEVM, params.Rules{})
+			require.NoError(t, parent.SetCode(broken, []byte{0x00}))
+			root, err := parent.Commit(true)
+			require.NoError(t, err)
+			chain.db.DeleteCode(crypto.Keccak256Hash([]byte{0x00}))
+			state, err := chain.StateAt(root)
+			require.NoError(t, err)
+			state.GetCode(broken)
+			require.Error(t, state.Error(), "test setup: the read must fail")
+			r.State = state
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, counter, block := newSpeculativeImportChain(t)
+			result := speculativeResultOf(t, chain, block)
+			tc.spoil(t, chain, result)
+			require.ErrorContains(t, chain.Validator().ValidateStateWithCache(block, result), tc.reason)
+
+			chain.SpeculativeCache().Reserve(block.Hash()).Complete(result, nil)
+			_, err := chain.InsertChain(types.Blocks{block})
+			require.NoError(t, err)
+			require.Equal(t, 1, counter.processed)
+			require.Zero(t, chain.SpeculativeCache().Hits())
+		})
+	}
+}
+
+// A block whose import fails because this node cannot read its state is not
+// recorded as bad, whether or not a speculative result with the same fault is
+// cached.
+func TestImportReadFaultIsNotRecorded(t *testing.T) {
+	var (
+		contract = common.HexToAddress("0xc0de0001")
+		code     = []byte{0x43, 0x60, 0x00, 0x55} // NUMBER; PUSH1 0; SSTORE
+		gspec    = &Genesis{
+			Config: params.TestChainConfig,
+			Alloc: GenesisAlloc{
+				specTestSender: {Balance: big.NewInt(params.KAIA)},
+				contract:       {Balance: common.Big0, Code: code},
+			},
+		}
+		signer = types.LatestSignerForChainID(gspec.Config.ChainID)
+		gendb  = database.NewMemoryDBManager()
+	)
+	blocks, _ := GenerateChain(gspec.Config, gspec.MustCommit(gendb), faker.NewFaker(), gendb, 1, func(_ int, b *BlockGen) {
+		tx, err := types.SignTx(types.NewTransaction(0, contract, common.Big0, 100000, common.Big1, nil), signer, specTestKey)
+		require.NoError(t, err)
+		b.AddTx(tx)
+	})
+	block := blocks[0]
+
+	for _, useCache := range []bool{false, true} {
+		db := database.NewMemoryDBManager()
+		gspec.MustCommit(db)
+		chain, err := NewBlockChain(db, nil, gspec.Config, faker.NewFaker(), vm.Config{})
+		require.NoError(t, err)
+		db.DeleteCode(crypto.Keccak256Hash(code))
+		if useCache {
+			result := speculativeResultOf(t, chain, block)
+			require.Error(t, result.State.Error(), "test setup: the read must fail")
+			chain.SpeculativeCache().Reserve(block.Hash()).Complete(result, nil)
+		}
+		_, err = chain.InsertChain(types.Blocks{block})
+		require.Error(t, err)
+		require.False(t, chain.HasBadBlock(block.Hash()), "a read fault must not record a bad block")
+		require.Zero(t, chain.SpeculativeCache().Hits())
+		chain.Stop()
+	}
+}
+
+// A new reservation while an import waits for the previous one changes neither:
+// the import gets the result it waits for, and the new entry stays.
+func TestSpeculativeCacheReserveWhileWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewSpeculativeResultCache()
+		first, second := &SpeculativeResult{UsedGas: 1}, &SpeculativeResult{UsedGas: 2}
+		firstHash, secondHash := common.Hash{1}, common.Hash{2}
+
+		firstEntry := cache.Reserve(firstHash)
+		got := make(chan *SpeculativeResult, 1)
+		go func() { got <- cache.TryGet(firstHash, time.Hour) }()
+		synctest.Wait() // TryGet waits for the first entry
+
+		cache.Reserve(secondHash).Complete(second, nil)
+		firstEntry.Complete(first, nil)
+		require.Same(t, first, <-got)
+		require.Same(t, second, cache.TryGet(secondHash, 0))
+	})
 }
