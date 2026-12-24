@@ -522,15 +522,6 @@ func (sdbBatch *shardedDBBatch) Release() {
 	}
 }
 
-func (sdbBatch *shardedDBBatch) Replay(w KeyValueWriter) error {
-	for _, batch := range sdbBatch.batches {
-		if err := batch.Replay(w); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (db *shardedDB) Stat(property string) (string, error) {
 	var stats strings.Builder
 	var errs strings.Builder

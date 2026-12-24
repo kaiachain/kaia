@@ -623,11 +623,6 @@ func (batch *dynamoBatch) Release() {
 	// nothing to do with dynamoBatch
 }
 
-func (batch *dynamoBatch) Replay(w KeyValueWriter) error {
-	logger.CritWithStack("Replay should not be called when using dynamodb batch")
-	return nil
-}
-
 func (dynamo *dynamoDB) Stat(property string) (string, error) {
 	return "", errors.New("unknown property")
 }

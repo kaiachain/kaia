@@ -414,9 +414,3 @@ func (b *rdbBatch) Reset() {
 func (b *rdbBatch) Release() {
 	b.b.Destroy()
 }
-
-// Replay replays the batch contents.
-func (b *rdbBatch) Replay(w KeyValueWriter) error {
-	b.db.logger.Crit("rocksdb batch does not implement Replay method")
-	return nil
-}

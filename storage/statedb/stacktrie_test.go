@@ -172,7 +172,7 @@ func TestStackTrieInsertAndHash(t *testing.T) {
 			{"13aa", "x___________________________3", "ff0dc70ce2e5db90ee42a4c2ad12139596b890e90eb4e16526ab38fa465b35cf"},
 		},
 	}
-	st := NewStackTrie(nil)
+	st := NewStackTrie()
 	for i, test := range tests {
 		// The StackTrie does not allow Insert(), Hash(), Insert(), ...
 		// so we will create new trie for every sequence length of inserts.
@@ -193,7 +193,7 @@ func TestStackTrieInsertAndHash(t *testing.T) {
 }
 
 func TestSizeBug(t *testing.T) {
-	st := NewStackTrie(nil)
+	st := NewStackTrie()
 	nt, _ := NewTrie(common.Hash{}, NewDatabase(database.NewMemoryDBManager()), nil)
 
 	leaf := common.FromHex("290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563")
@@ -208,7 +208,7 @@ func TestSizeBug(t *testing.T) {
 }
 
 func TestEmptyBug(t *testing.T) {
-	st := NewStackTrie(nil)
+	st := NewStackTrie()
 	nt, _ := NewTrie(common.Hash{}, NewDatabase(database.NewMemoryDBManager()), nil)
 
 	// leaf := common.FromHex("290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563")
@@ -234,7 +234,7 @@ func TestEmptyBug(t *testing.T) {
 }
 
 func TestValLength56(t *testing.T) {
-	st := NewStackTrie(nil)
+	st := NewStackTrie()
 	nt, _ := NewTrie(common.Hash{}, NewDatabase(database.NewMemoryDBManager()), nil)
 
 	// leaf := common.FromHex("290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563")
@@ -259,7 +259,7 @@ func TestValLength56(t *testing.T) {
 // TestUpdateSmallNodes tests a case where the leaves are small (both key and value),
 // which causes a lot of node-within-node. This case was found via fuzzing.
 func TestUpdateSmallNodes(t *testing.T) {
-	st := NewStackTrie(nil)
+	st := NewStackTrie()
 	nt, _ := NewTrie(common.Hash{}, NewDatabase(database.NewMemoryDBManager()), nil)
 	kvs := []struct {
 		K string
@@ -287,7 +287,7 @@ func TestUpdateSmallNodes(t *testing.T) {
 // This case was found via fuzzing.
 func TestUpdateVariableKeys(t *testing.T) {
 	t.SkipNow()
-	st := NewStackTrie(nil)
+	st := NewStackTrie()
 	nt, _ := NewTrie(common.Hash{}, NewDatabase(database.NewMemoryDBManager()), nil)
 	kvs := []struct {
 		K string
@@ -308,7 +308,7 @@ func TestUpdateVariableKeys(t *testing.T) {
 // TestStacktrieNotModifyValues checks that inserting blobs of data into the
 // stacktrie does not mutate the blobs
 func TestStacktrieNotModifyValues(t *testing.T) {
-	st := NewStackTrie(nil)
+	st := NewStackTrie()
 	{ // Test a very small trie
 		// Give it the value as a slice with large backing alloc,
 		// so if the stacktrie tries to append, it won't have to realloc
@@ -320,7 +320,7 @@ func TestStacktrieNotModifyValues(t *testing.T) {
 		if have := value; !bytes.Equal(have, want) {
 			t.Fatalf("tiny trie: have %#x want %#x", have, want)
 		}
-		st = NewStackTrie(nil)
+		st = NewStackTrie()
 	}
 	// Test with a larger trie
 	keyB := big.NewInt(1)
@@ -357,7 +357,7 @@ func TestStacktrieNotModifyValues(t *testing.T) {
 // serialize/unserialize it a lot
 func TestStacktrieSerialization(t *testing.T) {
 	var (
-		st       = NewStackTrie(nil)
+		st       = NewStackTrie()
 		nt, _    = NewTrie(common.Hash{}, NewDatabase(database.NewMemoryDBManager()), nil)
 		keyB     = big.NewInt(1)
 		keyDelta = big.NewInt(1)
@@ -386,7 +386,7 @@ func TestStacktrieSerialization(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		newSt, err := NewFromBinary(blob, nil)
+		newSt, err := NewFromBinary(blob)
 		if err != nil {
 			t.Fatal(err)
 		}
