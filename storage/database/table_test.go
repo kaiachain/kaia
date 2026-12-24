@@ -48,6 +48,34 @@ func TestTables(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestTableStoredKeys pins the directory and the prefix of every table. A change
+// here makes the data of existing nodes unreadable.
+func TestTableStoredKeys(t *testing.T) {
+	expected := [tableIDSize]struct{ dir, prefix string }{
+		databaseDirs:       {"misc", "databaseDirectory"},
+		migrationOldDBPath: {"misc", "migrationOldDBPath"},
+
+		ChaindatafetcherCheckpoint: {"misc", "chaindatafetcherCheckpoint"},
+
+		FastTrieProgress: {"misc", "TrieSync"},
+
+		BloomBits: {"misc", "B"},
+
+		ChildChainTxHashes:      {"bridgeservice", "ccTxHash"},
+		LastIndexedBlock:        {"bridgeservice", "LastIndexedBlockKey"},
+		AnchoredBlock:           {"bridgeservice", "LastServiceChainTxReceipt"},
+		ReceiptsFromParentChain: {"bridgeservice", "receiptFromParentChain"},
+		HandleTxHashes:          {"bridgeservice", "vt-tx-hash-key-"},
+		ParentOperatorFeePayer:  {"bridgeservice", "parentOperatorFeePayer"},
+		ChildOperatorFeePayer:   {"bridgeservice", "childOperatorFeePayer"},
+	}
+	for id, table := range tables {
+		require.NotEmpty(t, expected[id].prefix, "table %d is not pinned", id)
+		assert.Equal(t, expected[id].dir, dbBaseDirs[table.dir], "directory of %q", table.name)
+		assert.Equal(t, expected[id].prefix, table.prefix, "prefix of %q", table.name)
+	}
+}
+
 func TestTablesOfAllDatabases(t *testing.T) {
 	for _, dbm := range dbManagers {
 		for _, id := range []TableID{ChildChainTxHashes, BloomBits} {
