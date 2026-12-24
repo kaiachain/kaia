@@ -103,6 +103,8 @@ func TestStartDBMigration_NonSingleSurfacesCopyError(t *testing.T) {
 	require.NoError(t, srcSlot.Put([]byte("k"), []byte("v")))
 	src.dbs[MiscDB] = srcSlot
 	dst.dbs[MiscDB] = &failingBatchDB{Database: NewMemDB(), err: errors.New("forced put failure")}
+	src.initTables()
+	dst.initTables()
 
 	err := src.StartDBMigration(dst)
 	require.Error(t, err, "StartDBMigration must surface per-DB copy errors in the non-single path")

@@ -208,20 +208,6 @@ func TestDBManager_HeadFastBlockHash(t *testing.T) {
 	}
 }
 
-// TestDBManager_FastTrieProgress tests read and write operations of fast trie progress.
-func TestDBManager_FastTrieProgress(t *testing.T) {
-	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
-	for _, dbm := range dbManagers {
-		assert.Equal(t, uint64(0), dbm.ReadFastTrieProgress())
-
-		dbm.WriteFastTrieProgress(num1)
-		assert.Equal(t, num1, dbm.ReadFastTrieProgress())
-
-		dbm.WriteFastTrieProgress(num2)
-		assert.Equal(t, num2, dbm.ReadFastTrieProgress())
-	}
-}
-
 // TestDBManager_Header tests read, write and delete operations of blockchain headers.
 func TestDBManager_Header(t *testing.T) {
 	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
@@ -635,34 +621,6 @@ func TestDBManager_TxLookupEntry(t *testing.T) {
 	}
 }
 
-// TestDBManager_BloomBits tests read, write and delete operations of bloom bits
-func TestDBManager_BloomBits(t *testing.T) {
-	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
-	for _, dbm := range dbManagers {
-		hash1 := common.HexToHash("123456")
-		hash2 := common.HexToHash("654321")
-
-		sh, _ := dbm.ReadBloomBits(hash1[:])
-		assert.Nil(t, sh)
-
-		dbm.WriteBloomBits(hash1[:], hash1[:])
-
-		sh, err := dbm.ReadBloomBits(hash1[:])
-		if err != nil {
-			t.Fatal("Failed to read bloom bits", "err", err)
-		}
-		assert.Equal(t, hash1[:], sh)
-
-		dbm.WriteBloomBits(hash1[:], hash2[:])
-
-		sh, err = dbm.ReadBloomBits(hash1[:])
-		if err != nil {
-			t.Fatal("Failed to read bloom bits", "err", err)
-		}
-		assert.Equal(t, hash2[:], sh)
-	}
-}
-
 // TestDBManager_Sections tests read, write and delete operations of ValidSections and SectionHead.
 func TestDBManager_Sections(t *testing.T) {
 	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
@@ -754,57 +712,6 @@ func TestDBManager_Preimage(t *testing.T) {
 
 		assert.Equal(t, hash1[:], dbm.ReadPreimage(hash1))
 		assert.Equal(t, hash2[:], dbm.ReadPreimage(hash2))
-	}
-}
-
-// TestDBManager_ParentChain tests service chain related database operations, used in the parent chain.
-func TestDBManager_ParentChain(t *testing.T) {
-	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
-	for _, dbm := range dbManagers {
-		// 1. Read/Write SerivceChainTxHash
-		assert.Equal(t, common.Hash{}, dbm.ConvertChildChainBlockHashToParentChainTxHash(hash1))
-
-		dbm.WriteChildChainTxHash(hash1, hash1)
-		assert.Equal(t, hash1, dbm.ConvertChildChainBlockHashToParentChainTxHash(hash1))
-
-		dbm.WriteChildChainTxHash(hash1, hash2)
-		assert.Equal(t, hash2, dbm.ConvertChildChainBlockHashToParentChainTxHash(hash1))
-
-		// 2. Read/Write LastIndexedBlockNumber
-		assert.Equal(t, uint64(0), dbm.GetLastIndexedBlockNumber())
-
-		dbm.WriteLastIndexedBlockNumber(num1)
-		assert.Equal(t, num1, dbm.GetLastIndexedBlockNumber())
-
-		dbm.WriteLastIndexedBlockNumber(num2)
-		assert.Equal(t, num2, dbm.GetLastIndexedBlockNumber())
-	}
-}
-
-// TestDBManager_ChildChain tests service chain related database operations, used in the child chain.
-func TestDBManager_ChildChain(t *testing.T) {
-	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
-	for _, dbm := range dbManagers {
-		// 1. Read/Write AnchoredBlockNumber
-		assert.Equal(t, uint64(0), dbm.ReadAnchoredBlockNumber())
-
-		dbm.WriteAnchoredBlockNumber(num1)
-		assert.Equal(t, num1, dbm.ReadAnchoredBlockNumber())
-
-		dbm.WriteAnchoredBlockNumber(num2)
-		assert.Equal(t, num2, dbm.ReadAnchoredBlockNumber())
-
-		// 2. Read/Write ReceiptFromParentChain
-		// TODO-Kaia-Database Implement this!
-
-		// 3. Read/Write HandleTxHashFromRequestTxHash
-		assert.Equal(t, common.Hash{}, dbm.ReadHandleTxHashFromRequestTxHash(hash1))
-
-		dbm.WriteHandleTxHashFromRequestTxHash(hash1, hash1)
-		assert.Equal(t, hash1, dbm.ReadHandleTxHashFromRequestTxHash(hash1))
-
-		dbm.WriteHandleTxHashFromRequestTxHash(hash1, hash2)
-		assert.Equal(t, hash2, dbm.ReadHandleTxHashFromRequestTxHash(hash1))
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
+	"github.com/kaiachain/kaia/storage/database"
 )
 
 var ErrGetServiceChainPHInMCEH = errors.New("ServiceChainPH isn't set in MainChainEventHandler")
@@ -65,19 +66,19 @@ func (mce *MainChainEventHandler) GetChildChainIndexingEnabled() bool {
 
 // GetLastIndexedBlockNumber returns the last child block number indexed to chain DB.
 func (mce *MainChainEventHandler) GetLastIndexedBlockNumber() uint64 {
-	return mce.mainbridge.chainDB.GetLastIndexedBlockNumber()
+	return readNumber(mce.mainbridge.chainDB.Table(database.LastIndexedBlock))
 }
 
 // WriteLastIndexedBlockNumber writes the last child block number indexed to chain DB.
 func (mce *MainChainEventHandler) WriteLastIndexedBlockNumber(blockNum uint64) {
-	mce.mainbridge.chainDB.WriteLastIndexedBlockNumber(blockNum)
+	writeNumber(mce.mainbridge.chainDB.Table(database.LastIndexedBlock), blockNum)
 }
 
 // ConvertChildChainBlockHashToParentChainTxHash returns a transaction hash of a transaction which contains
 // AnchoringData, with the key made with given child chain block hash.
 // Index is built when service chain indexing is enabled.
 func (mce *MainChainEventHandler) ConvertChildChainBlockHashToParentChainTxHash(scBlockHash common.Hash) common.Hash {
-	return mce.mainbridge.chainDB.ConvertChildChainBlockHashToParentChainTxHash(scBlockHash)
+	return readHash(mce.mainbridge.chainDB.Table(database.ChildChainTxHashes), scBlockHash.Bytes())
 }
 
 // decodeAndWriteAnchoringTx decodes and stores a transaction hash of a transaction which contains
@@ -94,7 +95,7 @@ func (mce *MainChainEventHandler) decodeAndWriteAnchoringTx(tx *types.Transactio
 		logger.Warn("failed to decode anchoring tx", "txHash", tx.Hash().String(), "err", err)
 		return
 	}
-	mce.mainbridge.chainDB.WriteChildChainTxHash(decodedData.GetBlockHash(), tx.Hash())
+	writeHash(mce.mainbridge.chainDB.Table(database.ChildChainTxHashes), decodedData.GetBlockHash().Bytes(), tx.Hash())
 	logger.Trace("Write anchoring data on chainDB", "blockHash", decodedData.GetBlockNumber().String(), "anchoring txHash", tx.Hash().String())
 }
 

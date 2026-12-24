@@ -67,7 +67,6 @@ func TestDBManager_WriteAndRead_Functional(t *testing.T) {
 			testWriteAndReadHeaderHash(t, dbManager)
 			testWriteAndReadBlockHash(t, dbManager)
 			testWriteAndReadFastBlockHash(t, dbManager)
-			testWriteAndReadFastTrieProgress(t, dbManager)
 			testWriteAndReadHeader(t, dbManager)
 			testWriteAndReadBody(t, dbManager)
 			testWriteAndReadTd(t, dbManager)
@@ -152,21 +151,6 @@ func testWriteAndReadFastBlockHash(t *testing.T, dbManager database.DBManager) {
 	// 3. After overwrite, overwritten hash should be returned.
 	dbManager.WriteHeadFastBlockHash(hash2)
 	assert.Equal(t, hash2, dbManager.ReadHeadFastBlockHash())
-
-	// 4. Delete operation is not supported.
-}
-
-func testWriteAndReadFastTrieProgress(t *testing.T, dbManager database.DBManager) {
-	// 1. Before write, empty hash should be returned.
-	assert.Equal(t, uint64(0), dbManager.ReadFastTrieProgress())
-
-	// 2. After write, written hash should be returned.
-	dbManager.WriteFastTrieProgress(111)
-	assert.Equal(t, uint64(111), dbManager.ReadFastTrieProgress())
-
-	// 3. After overwrite, overwritten hash should be returned.
-	dbManager.WriteFastTrieProgress(222)
-	assert.Equal(t, uint64(222), dbManager.ReadFastTrieProgress())
 
 	// 4. Delete operation is not supported.
 }
