@@ -570,7 +570,15 @@ func (v *BlockValidator) ValidateState(block, parent *types.Block, statedb *stat
 // the bloom and receipt root that were computed during speculative execution.
 // It trusts cached.Bloom and cached.ReceiptHash: it does not check that they
 // were derived from cached.Receipts. See SpeculativeResult for the contract.
+// A result without a state, or whose state had a read error, is refused, so
+// that the import executes the block itself.
 func (v *BlockValidator) ValidateStateWithCache(block *types.Block, cached *SpeculativeResult) error {
+	if cached.State == nil {
+		return errors.New("speculative result has no state")
+	}
+	if err := cached.State.Error(); err != nil {
+		return fmt.Errorf("speculative result has a state access error: %w", err)
+	}
 	return v.validateState(block, cached.Bloom, cached.ReceiptHash, cached.State.IntermediateRoot(true), cached.UsedGas)
 }
 

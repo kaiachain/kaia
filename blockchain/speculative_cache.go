@@ -34,6 +34,10 @@ import (
 // including FinalizeState effects (block rewards, state root). Do NOT
 // mirror Process() manually; call it directly.
 //
+// The producer MUST open the parent state with PrunableStateAt. With StateAt
+// the result passes the import, but live pruning never learns which trie nodes
+// the block made obsolete, and they stay in the database.
+//
 // The import checks State, UsedGas, Bloom and ReceiptHash against the header.
 // It does not derive Bloom and ReceiptHash again, so nothing checks Receipts
 // and Logs: the import stores and publishes them as given. The producer MUST
@@ -106,8 +110,8 @@ func NewSpeculativeResultCache() *SpeculativeResultCache {
 // execution finishes.
 //
 // If an existing entry is present (e.g., from a previous round), it is
-// replaced. In-flight waiters on the old entry will time out gracefully
-// via the timeout parameter of TryGet.
+// replaced. A waiter on the old entry still gets its result if the producer
+// completes it within the timeout of TryGet.
 func (c *SpeculativeResultCache) Reserve(hash common.Hash) *speculativeEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
