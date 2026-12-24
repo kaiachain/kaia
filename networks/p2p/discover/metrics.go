@@ -18,7 +18,7 @@
 
 package discover
 
-import "github.com/rcrowley/go-metrics"
+import "github.com/kaiachain/kaia/metrics"
 
 var (
 	bucketEntriesGauge      = metrics.NewRegisteredGauge("discover/bucketEntries", nil)      // the closest nodes list gauge

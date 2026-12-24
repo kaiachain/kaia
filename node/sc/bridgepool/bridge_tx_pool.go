@@ -32,7 +32,7 @@ import (
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/log"
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 var logger = log.NewModuleLogger(log.ServiceChain)

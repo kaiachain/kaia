@@ -1,3 +1,7 @@
+// This file is derived from exp/exp.go of github.com/rcrowley/go-metrics
+// (cac0b30c2563), Copyright 2012 Richard Crowley. All rights reserved.
+// See LICENSE.go-metrics in the parent directory for the original copyright and license.
+
 package exp
 
 import (
@@ -6,12 +10,12 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 type exp struct {
 	expvarLock sync.Mutex // expvar panics if you try to register the same var twice, so we must probe it safely
-	registry   metrics.Registry
+	registry   *metrics.Registry
 }
 
 func (exp *exp) expHandler(w http.ResponseWriter, r *http.Request) {
@@ -32,8 +36,8 @@ func (exp *exp) expHandler(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "\n}\n")
 }
 
-// Exp will register an expvar powered metrics handler with http.DefaultServeMux on "/debug/vars"
-func Exp(r metrics.Registry) {
+// Exp will register an expvar powered metrics handler with http.DefaultServeMux on "/debug/metrics"
+func Exp(r *metrics.Registry) {
 	h := ExpHandler(r)
 	// this would cause a panic:
 	// panic: http: multiple registrations for /debug/vars
@@ -43,7 +47,7 @@ func Exp(r metrics.Registry) {
 }
 
 // ExpHandler will return an expvar powered metrics handler.
-func ExpHandler(r metrics.Registry) http.Handler {
+func ExpHandler(r *metrics.Registry) http.Handler {
 	e := exp{sync.Mutex{}, r}
 	return http.HandlerFunc(e.expHandler)
 }
@@ -76,22 +80,22 @@ func (exp *exp) getFloat(name string) *expvar.Float {
 	return v
 }
 
-func (exp *exp) publishCounter(name string, metric metrics.Counter) {
+func (exp *exp) publishCounter(name string, metric *metrics.Counter) {
 	v := exp.getInt(name)
 	v.Set(metric.Count())
 }
 
-func (exp *exp) publishGauge(name string, metric metrics.Gauge) {
+func (exp *exp) publishGauge(name string, metric *metrics.Gauge) {
 	v := exp.getInt(name)
 	v.Set(metric.Value())
 }
 
-func (exp *exp) publishGaugeFloat64(name string, metric metrics.GaugeFloat64) {
+func (exp *exp) publishGaugeFloat64(name string, metric *metrics.GaugeFloat64) {
 	exp.getFloat(name).Set(metric.Value())
 }
 
-func (exp *exp) publishHistogram(name string, metric metrics.Histogram) {
-	h := metric.Snapshot()
+func (exp *exp) publishHistogram(name string, metric *metrics.Histogram) {
+	h := metric.Snapshot().Sorted()
 	ps := h.Percentiles([]float64{0.5, 0.75, 0.95, 0.99, 0.999})
 	exp.getInt(name + ".count").Set(h.Count())
 	exp.getFloat(name + ".min").Set(float64(h.Min()))
@@ -105,7 +109,7 @@ func (exp *exp) publishHistogram(name string, metric metrics.Histogram) {
 	exp.getFloat(name + ".999-percentile").Set(ps[4])
 }
 
-func (exp *exp) publishMeter(name string, metric metrics.Meter) {
+func (exp *exp) publishMeter(name string, metric *metrics.Meter) {
 	m := metric.Snapshot()
 	exp.getInt(name + ".count").Set(m.Count())
 	exp.getFloat(name + ".one-minute").Set(m.Rate1())
@@ -114,8 +118,8 @@ func (exp *exp) publishMeter(name string, metric metrics.Meter) {
 	exp.getFloat(name + ".mean").Set(m.RateMean())
 }
 
-func (exp *exp) publishTimer(name string, metric metrics.Timer) {
-	t := metric.Snapshot()
+func (exp *exp) publishTimer(name string, metric *metrics.Timer) {
+	t := metric.Snapshot().Sorted()
 	ps := t.Percentiles([]float64{0.5, 0.75, 0.95, 0.99, 0.999})
 	exp.getInt(name + ".count").Set(t.Count())
 	exp.getFloat(name + ".min").Set(float64(t.Min()))
@@ -136,18 +140,18 @@ func (exp *exp) publishTimer(name string, metric metrics.Timer) {
 func (exp *exp) syncToExpvar() {
 	exp.registry.Each(func(name string, i interface{}) {
 		switch i.(type) {
-		case metrics.Counter:
-			exp.publishCounter(name, i.(metrics.Counter))
-		case metrics.Gauge:
-			exp.publishGauge(name, i.(metrics.Gauge))
-		case metrics.GaugeFloat64:
-			exp.publishGaugeFloat64(name, i.(metrics.GaugeFloat64))
-		case metrics.Histogram:
-			exp.publishHistogram(name, i.(metrics.Histogram))
-		case metrics.Meter:
-			exp.publishMeter(name, i.(metrics.Meter))
-		case metrics.Timer:
-			exp.publishTimer(name, i.(metrics.Timer))
+		case *metrics.Counter:
+			exp.publishCounter(name, i.(*metrics.Counter))
+		case *metrics.Gauge:
+			exp.publishGauge(name, i.(*metrics.Gauge))
+		case *metrics.GaugeFloat64:
+			exp.publishGaugeFloat64(name, i.(*metrics.GaugeFloat64))
+		case *metrics.Histogram:
+			exp.publishHistogram(name, i.(*metrics.Histogram))
+		case *metrics.Meter:
+			exp.publishMeter(name, i.(*metrics.Meter))
+		case *metrics.Timer:
+			exp.publishTimer(name, i.(*metrics.Timer))
 		default:
 			panic(fmt.Sprintf("unsupported type for '%s': %T", name, i))
 		}

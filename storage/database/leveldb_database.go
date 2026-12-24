@@ -30,9 +30,8 @@ import (
 
 	"github.com/kaiachain/kaia/common/fdlimit"
 	"github.com/kaiachain/kaia/log"
-	kaiametrics "github.com/kaiachain/kaia/metrics"
+	"github.com/kaiachain/kaia/metrics"
 	metricutils "github.com/kaiachain/kaia/metrics/utils"
-	"github.com/rcrowley/go-metrics"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/errors"
 	"github.com/syndtr/goleveldb/leveldb/filter"
@@ -98,34 +97,34 @@ type levelDB struct {
 	fn string      // filename for reporting
 	db *leveldb.DB // LevelDB instance
 
-	writeDelayCountMeter    metrics.Meter // Meter for measuring the cumulative number of write delays
-	writeDelayDurationMeter metrics.Meter // Meter for measuring the cumulative duration of write delays
+	writeDelayCountMeter    *metrics.Meter // Meter for measuring the cumulative number of write delays
+	writeDelayDurationMeter *metrics.Meter // Meter for measuring the cumulative duration of write delays
 
-	aliveSnapshotsMeter metrics.Meter // Meter for measuring the number of alive snapshots
-	aliveIteratorsMeter metrics.Meter // Meter for measuring the number of alive iterators
+	aliveSnapshotsMeter *metrics.Meter // Meter for measuring the number of alive snapshots
+	aliveIteratorsMeter *metrics.Meter // Meter for measuring the number of alive iterators
 
-	compTimer              kaiametrics.HybridTimer // Meter for measuring the total time spent in database compaction
-	compReadMeter          metrics.Meter           // Meter for measuring the data read during compaction
-	compWriteMeter         metrics.Meter           // Meter for measuring the data written during compaction
-	diskReadMeter          metrics.Meter           // Meter for measuring the effective amount of data read
-	diskWriteMeter         metrics.Meter           // Meter for measuring the effective amount of data written
-	blockCacheGauge        metrics.Gauge           // Gauge for measuring the current size of block cache
-	openedTablesCountMeter metrics.Meter
-	memCompGauge           metrics.Gauge // Gauge for tracking the number of memory compaction
-	level0CompGauge        metrics.Gauge // Gauge for tracking the number of table compaction in level0
-	nonlevel0CompGauge     metrics.Gauge // Gauge for tracking the number of table compaction in non0 level
-	seekCompGauge          metrics.Gauge // Gauge for tracking the number of table compaction caused by read opt
+	compTimer              metrics.HybridTimer // Meter for measuring the total time spent in database compaction
+	compReadMeter          *metrics.Meter      // Meter for measuring the data read during compaction
+	compWriteMeter         *metrics.Meter      // Meter for measuring the data written during compaction
+	diskReadMeter          *metrics.Meter      // Meter for measuring the effective amount of data read
+	diskWriteMeter         *metrics.Meter      // Meter for measuring the effective amount of data written
+	blockCacheGauge        *metrics.Gauge      // Gauge for measuring the current size of block cache
+	openedTablesCountMeter *metrics.Meter
+	memCompGauge           *metrics.Gauge // Gauge for tracking the number of memory compaction
+	level0CompGauge        *metrics.Gauge // Gauge for tracking the number of table compaction in level0
+	nonlevel0CompGauge     *metrics.Gauge // Gauge for tracking the number of table compaction in non0 level
+	seekCompGauge          *metrics.Gauge // Gauge for tracking the number of table compaction caused by read opt
 
-	levelSizesGauge     []metrics.Gauge
-	levelTablesGauge    []metrics.Gauge
-	levelReadGauge      []metrics.Gauge
-	levelWriteGauge     []metrics.Gauge
-	levelDurationsGauge []metrics.Gauge
+	levelSizesGauge     []*metrics.Gauge
+	levelTablesGauge    []*metrics.Gauge
+	levelReadGauge      []*metrics.Gauge
+	levelWriteGauge     []*metrics.Gauge
+	levelDurationsGauge []*metrics.Gauge
 
 	perfCheck       bool
-	getTimer        kaiametrics.HybridTimer
-	putTimer        kaiametrics.HybridTimer
-	batchWriteTimer kaiametrics.HybridTimer
+	getTimer        metrics.HybridTimer
+	putTimer        metrics.HybridTimer
+	batchWriteTimer metrics.HybridTimer
 
 	quitLock sync.Mutex      // Mutex protecting the quit channel access
 	quitChan chan chan error // Quit channel to stop the metrics collection before closing the database
@@ -364,7 +363,7 @@ func (db *levelDB) Meter(prefix string) {
 	db.writeDelayDurationMeter = metrics.NewRegisteredMeter(prefix+"writedelay/duration", nil)
 	db.aliveSnapshotsMeter = metrics.NewRegisteredMeter(prefix+"snapshots", nil)
 	db.aliveIteratorsMeter = metrics.NewRegisteredMeter(prefix+"iterators", nil)
-	db.compTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"compaction/time", nil)
+	db.compTimer = metrics.NewRegisteredHybridTimer(prefix+"compaction/time", nil)
 	db.compReadMeter = metrics.NewRegisteredMeter(prefix+"compaction/read", nil)
 	db.compWriteMeter = metrics.NewRegisteredMeter(prefix+"compaction/write", nil)
 	db.diskReadMeter = metrics.NewRegisteredMeter(prefix+"disk/read", nil)
@@ -373,9 +372,9 @@ func (db *levelDB) Meter(prefix string) {
 
 	db.openedTablesCountMeter = metrics.NewRegisteredMeter(prefix+"opendedtables", nil)
 
-	db.getTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"get/time", nil)
-	db.putTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"put/time", nil)
-	db.batchWriteTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"batchwrite/time", nil)
+	db.getTimer = metrics.NewRegisteredHybridTimer(prefix+"get/time", nil)
+	db.putTimer = metrics.NewRegisteredHybridTimer(prefix+"put/time", nil)
+	db.batchWriteTimer = metrics.NewRegisteredHybridTimer(prefix+"batchwrite/time", nil)
 
 	db.memCompGauge = metrics.NewRegisteredGauge(prefix+"compact/memory", nil)
 	db.level0CompGauge = metrics.NewRegisteredGauge(prefix+"compact/level0", nil)
@@ -383,7 +382,7 @@ func (db *levelDB) Meter(prefix string) {
 	db.seekCompGauge = metrics.NewRegisteredGauge(prefix+"compact/seek", nil)
 
 	// Short circuit metering if the metrics system is disabled
-	// Above meters are initialized by NilMeter if metricutils.Enabled == false
+	// The meters above are registered either way; without metrics the collector below is not started.
 	if !metricutils.Enabled {
 		return
 	}

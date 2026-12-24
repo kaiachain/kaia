@@ -29,7 +29,7 @@ import (
 
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/common/hexutil"
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 // The fields below define the low level database schema prefixing.

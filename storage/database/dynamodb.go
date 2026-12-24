@@ -43,15 +43,14 @@ import (
 	"github.com/aws/aws-sdk-go/service/dynamodb/dynamodbattribute"
 	"github.com/kaiachain/kaia/common/hexutil"
 	"github.com/kaiachain/kaia/log"
-	kaiametrics "github.com/kaiachain/kaia/metrics"
+	"github.com/kaiachain/kaia/metrics"
 	"github.com/pkg/errors"
-	"github.com/rcrowley/go-metrics"
 )
 
 var overSizedDataPrefix = []byte("oversizeditem")
 
 // Performance of batch operations of DynamoDB are collected by default.
-var dynamoBatchWriteTimeMeter metrics.Meter = &metrics.NilMeter{}
+var dynamoBatchWriteTimeMeter *metrics.Meter
 
 // errors
 var dataNotFoundErr = errors.New("data is not found with the given key")
@@ -107,8 +106,8 @@ type dynamoDB struct {
 	logger log.Logger // Contextual logger tracking the database path
 
 	// metrics
-	getTimer kaiametrics.HybridTimer
-	putTimer kaiametrics.HybridTimer
+	getTimer metrics.HybridTimer
+	putTimer metrics.HybridTimer
 }
 
 type DynamoData struct {
@@ -443,8 +442,8 @@ func (dynamo *dynamoDB) Close() {
 }
 
 func (dynamo *dynamoDB) Meter(prefix string) {
-	dynamo.getTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"get/time", nil)
-	dynamo.putTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"put/time", nil)
+	dynamo.getTimer = metrics.NewRegisteredHybridTimer(prefix+"get/time", nil)
+	dynamo.putTimer = metrics.NewRegisteredHybridTimer(prefix+"put/time", nil)
 	dynamoBatchWriteTimeMeter = metrics.NewRegisteredMeter(prefix+"batchwrite/time", nil)
 }
 

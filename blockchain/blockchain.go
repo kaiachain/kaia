@@ -54,13 +54,12 @@ import (
 	"github.com/kaiachain/kaia/kaiax/gov"
 	"github.com/kaiachain/kaia/kaiax/valset"
 	"github.com/kaiachain/kaia/log"
-	kaiametrics "github.com/kaiachain/kaia/metrics"
+	"github.com/kaiachain/kaia/metrics"
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/rlp"
 	"github.com/kaiachain/kaia/snapshot"
 	"github.com/kaiachain/kaia/storage/database"
 	"github.com/kaiachain/kaia/storage/statedb"
-	"github.com/rcrowley/go-metrics"
 )
 
 // If total insertion time of a block exceeds insertTimeLimit,
@@ -68,29 +67,29 @@ import (
 const insertTimeLimit = common.PrettyDuration(time.Second)
 
 var (
-	accountReadTimer   = kaiametrics.NewRegisteredHybridTimer("state/account/reads", nil)
-	accountHashTimer   = kaiametrics.NewRegisteredHybridTimer("state/account/hashes", nil)
-	accountUpdateTimer = kaiametrics.NewRegisteredHybridTimer("state/account/updates", nil)
-	accountCommitTimer = kaiametrics.NewRegisteredHybridTimer("state/account/commits", nil)
+	accountReadTimer   = metrics.NewRegisteredHybridTimer("state/account/reads", nil)
+	accountHashTimer   = metrics.NewRegisteredHybridTimer("state/account/hashes", nil)
+	accountUpdateTimer = metrics.NewRegisteredHybridTimer("state/account/updates", nil)
+	accountCommitTimer = metrics.NewRegisteredHybridTimer("state/account/commits", nil)
 
-	storageReadTimer   = kaiametrics.NewRegisteredHybridTimer("state/storage/reads", nil)
-	storageHashTimer   = kaiametrics.NewRegisteredHybridTimer("state/storage/hashes", nil)
-	storageUpdateTimer = kaiametrics.NewRegisteredHybridTimer("state/storage/updates", nil)
-	storageCommitTimer = kaiametrics.NewRegisteredHybridTimer("state/storage/commits", nil)
+	storageReadTimer   = metrics.NewRegisteredHybridTimer("state/storage/reads", nil)
+	storageHashTimer   = metrics.NewRegisteredHybridTimer("state/storage/hashes", nil)
+	storageUpdateTimer = metrics.NewRegisteredHybridTimer("state/storage/updates", nil)
+	storageCommitTimer = metrics.NewRegisteredHybridTimer("state/storage/commits", nil)
 
 	snapshotAccountReadTimer = metrics.NewRegisteredTimer("state/snapshot/account/reads", nil)
 	snapshotStorageReadTimer = metrics.NewRegisteredTimer("state/snapshot/storage/reads", nil)
 	snapshotCommitTimer      = metrics.NewRegisteredTimer("state/snapshot/commits", nil)
 
 	blockBaseFee        = metrics.NewRegisteredGauge("chain/basefee", nil)
-	blockInsertTimer    = kaiametrics.NewRegisteredHybridTimer("chain/inserts", nil)
-	blockProcessTimer   = kaiametrics.NewRegisteredHybridTimer("chain/process", nil)
-	blockExecutionTimer = kaiametrics.NewRegisteredHybridTimer("chain/execution", nil)
-	blockFinalizeTimer  = kaiametrics.NewRegisteredHybridTimer("chain/finalize", nil)
-	blockValidateTimer  = kaiametrics.NewRegisteredHybridTimer("chain/validate", nil)
-	blockAgeTimer       = kaiametrics.NewRegisteredHybridTimer("chain/age", nil)
+	blockInsertTimer    = metrics.NewRegisteredHybridTimer("chain/inserts", nil)
+	blockProcessTimer   = metrics.NewRegisteredHybridTimer("chain/process", nil)
+	blockExecutionTimer = metrics.NewRegisteredHybridTimer("chain/execution", nil)
+	blockFinalizeTimer  = metrics.NewRegisteredHybridTimer("chain/finalize", nil)
+	blockValidateTimer  = metrics.NewRegisteredHybridTimer("chain/validate", nil)
+	blockAgeTimer       = metrics.NewRegisteredHybridTimer("chain/age", nil)
 
-	blockPrefetchExecuteTimer   = kaiametrics.NewRegisteredHybridTimer("chain/prefetch/executes", nil)
+	blockPrefetchExecuteTimer   = metrics.NewRegisteredHybridTimer("chain/prefetch/executes", nil)
 	blockPrefetchInterruptMeter = metrics.NewRegisteredMeter("chain/prefetch/interrupts", nil)
 
 	ErrNoGenesis            = errors.New("genesis not found in chain")

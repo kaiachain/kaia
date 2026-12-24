@@ -23,7 +23,7 @@ import (
 
 	"github.com/VictoriaMetrics/fastcache"
 	"github.com/alecthomas/units"
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 var (

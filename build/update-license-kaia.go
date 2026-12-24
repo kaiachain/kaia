@@ -101,8 +101,6 @@ var (
 		"log/term",
 		"node/cn/tracers",
 		"metrics/exp",
-		"metrics/influxdb",
-		"metrics/librato",
 	}
 
 	skipSuffixes = []string{
@@ -205,9 +203,6 @@ var (
 		"metrics/histogram.go":                               "metrics/histogram.go",
 		"metrics/timer_test.go":                              "metrics/timer_test.go",
 		"metrics/runtime_no_gccpufraction.go":                "metrics/runtime_no_gccpufraction.go",
-		"metrics/librato/client.go":                          "metrics/librato/client.go",
-		"metrics/librato/librato.go":                         "metrics/librato/librato.go",
-		"metrics/influxdb/influxdb.go":                       "metrics/influxdb/influxdb.go",
 		"metrics/json_test.go":                               "metrics/json_test.go",
 		"metrics/writer.go":                                  "metrics/writer.go",
 		"metrics/sample.go":                                  "metrics/sample.go",

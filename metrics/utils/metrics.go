@@ -16,18 +16,16 @@ import (
 	"time"
 
 	"github.com/kaiachain/kaia/log"
+	"github.com/kaiachain/kaia/metrics"
 	prometheusmetrics "github.com/kaiachain/kaia/metrics/prometheus"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"github.com/rcrowley/go-metrics"
 	"github.com/urfave/cli/v2"
 )
 
-// Enabled is checked by the constructor functions for all of the
-// standard metrics.  If it is true, the metric returned is a stub.
-//
-// This global kill-switch helps quantify the observer effect and makes
-// for less cluttered pprof profiles.
+// Enabled reports whether metrics collection was requested on the command
+// line. Metrics are registered either way; the flag gates the code that
+// updates some of them and the export.
 var Enabled = false
 
 var (
@@ -59,6 +57,19 @@ func init() {
 	}
 }
 
+// BuildInfoSeries is the series node.RegisterBuildInfo registers directly on
+// the default Prometheus registerer.
+const BuildInfoSeries = MetricNamespace + "_build_info"
+
+// NewPrometheusExporter returns the node's exporter of r on the default
+// Prometheus registerer. It leaves BuildInfoSeries to its own collector: two
+// collectors that publish one name would fail every scrape.
+func NewPrometheusExporter(r *metrics.Registry, interval time.Duration) *prometheusmetrics.PrometheusConfig {
+	exporter := prometheusmetrics.NewPrometheusProvider(r, MetricNamespace, "", prometheus.DefaultRegisterer, interval)
+	exporter.Reserve(BuildInfoSeries)
+	return exporter
+}
+
 func newPrometheusMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
@@ -72,8 +83,7 @@ func StartMetricCollectionAndExport(ctx *cli.Context) {
 		logger.Info("Enabling metrics collection")
 		if EnabledPrometheusExport {
 			logger.Info("Enabling Prometheus Exporter")
-			pClient := prometheusmetrics.NewPrometheusProvider(metrics.DefaultRegistry, MetricNamespace,
-				"", prometheus.DefaultRegisterer, metricsCollectionInterval)
+			pClient := NewPrometheusExporter(metrics.DefaultRegistry, metricsCollectionInterval)
 			go pClient.UpdatePrometheusMetrics()
 
 			port := ctx.Int(PrometheusExporterPortFlag)
@@ -109,7 +119,7 @@ func CollectProcessMetrics(refresh time.Duration) {
 	memInuse := metrics.GetOrRegisterMeter("system/memory/inuse", metrics.DefaultRegistry)
 	memPauses := metrics.GetOrRegisterMeter("system/memory/pauses", metrics.DefaultRegistry)
 
-	var diskReads, diskReadBytes, diskWrites, diskWriteBytes metrics.Meter
+	var diskReads, diskReadBytes, diskWrites, diskWriteBytes *metrics.Meter
 	if err := ReadDiskStats(diskstats[0]); err == nil {
 		diskReads = metrics.GetOrRegisterMeter("system/disk/readcount", metrics.DefaultRegistry)
 		diskReadBytes = metrics.GetOrRegisterMeter("system/disk/readdata", metrics.DefaultRegistry)

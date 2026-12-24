@@ -1,6 +1,6 @@
 package impl
 
-import "github.com/rcrowley/go-metrics"
+import "github.com/kaiachain/kaia/metrics"
 
 var (
 	numBidsGauge         = metrics.NewRegisteredGauge("kaiax/auction/bidpool/num/bids", nil)

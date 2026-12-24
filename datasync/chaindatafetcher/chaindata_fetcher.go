@@ -36,11 +36,11 @@ import (
 	cfTypes "github.com/kaiachain/kaia/datasync/chaindatafetcher/types"
 	"github.com/kaiachain/kaia/event"
 	"github.com/kaiachain/kaia/log"
+	"github.com/kaiachain/kaia/metrics"
 	"github.com/kaiachain/kaia/networks/p2p"
 	"github.com/kaiachain/kaia/networks/rpc"
 	"github.com/kaiachain/kaia/node"
 	"github.com/kaiachain/kaia/node/cn/tracers"
-	"github.com/rcrowley/go-metrics"
 )
 
 const (
@@ -515,7 +515,7 @@ func (f *ChainDataFetcher) updateCheckpoint(num int64) error {
 	return nil
 }
 
-func getInsertionTimeGauge(reqType cfTypes.RequestType) metrics.Gauge {
+func getInsertionTimeGauge(reqType cfTypes.RequestType) *metrics.Gauge {
 	switch reqType {
 	case cfTypes.RequestTypeTransaction:
 		return txsInsertionTimeGauge
@@ -531,7 +531,7 @@ func getInsertionTimeGauge(reqType cfTypes.RequestType) metrics.Gauge {
 		return traceGroupInsertionTimeGauge
 	default:
 		logger.Warn("the request type is not supported", "type", reqType)
-		return metrics.NilGauge{}
+		return nil
 	}
 }
 
@@ -548,7 +548,7 @@ func (f *ChainDataFetcher) updateInsertionTimeGauge(insert HandleChainEventFn) H
 	}
 }
 
-func getInsertionRetryGauge(reqType cfTypes.RequestType) metrics.Gauge {
+func getInsertionRetryGauge(reqType cfTypes.RequestType) *metrics.Gauge {
 	switch reqType {
 	case cfTypes.RequestTypeTransaction:
 		return txsInsertionRetryGauge
@@ -564,7 +564,7 @@ func getInsertionRetryGauge(reqType cfTypes.RequestType) metrics.Gauge {
 		return traceGroupInsertionRetryGauge
 	default:
 		logger.Warn("the request type is not supported", "type", reqType)
-		return metrics.NilGauge{}
+		return nil
 	}
 }
 

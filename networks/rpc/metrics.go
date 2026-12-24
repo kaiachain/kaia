@@ -15,7 +15,7 @@
 // along with the Kaia library. If not, see <http://www.gnu.org/licenses/>.
 package rpc
 
-import "github.com/rcrowley/go-metrics"
+import "github.com/kaiachain/kaia/metrics"
 
 var (
 	rpcTotalRequestsCounter    = metrics.NewRegisteredCounter("rpc/counts/total", nil)

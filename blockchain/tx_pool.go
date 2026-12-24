@@ -40,8 +40,8 @@ import (
 	"github.com/kaiachain/kaia/kaiax"
 	"github.com/kaiachain/kaia/kaiax/gov"
 	"github.com/kaiachain/kaia/kerrors"
+	"github.com/kaiachain/kaia/metrics"
 	"github.com/kaiachain/kaia/params"
-	"github.com/rcrowley/go-metrics"
 )
 
 const (

@@ -38,9 +38,9 @@ import (
 	"time"
 
 	"github.com/kaiachain/kaia/log"
+	"github.com/kaiachain/kaia/metrics"
 	"github.com/kaiachain/kaia/metrics/exp"
 	"github.com/kaiachain/kaia/params"
-	"github.com/rcrowley/go-metrics"
 )
 
 // Handler is the global debugging handler.
@@ -142,7 +142,7 @@ func (h *HandlerT) StartPProf(ptrAddr *string, ptrPort *int) error {
 	httpServer := &http.Server{Addr: serverAddr}
 
 	if !h.handlerInited {
-		// Hook go-metrics into expvar on any /debug/metrics request, load all vars
+		// Hook node metrics into expvar on any /debug/metrics request, load all vars
 		// from the registry into expvar, and execute regular expvar handler.
 		exp.Exp(metrics.DefaultRegistry)
 		h.handlerInited = true

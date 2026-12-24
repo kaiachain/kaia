@@ -28,8 +28,8 @@ import (
 
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/log"
+	"github.com/kaiachain/kaia/metrics"
 	"github.com/kaiachain/kaia/storage/database"
-	"github.com/rcrowley/go-metrics"
 	"github.com/steakknife/bloomfilter"
 )
 

@@ -8,105 +8,144 @@
 package prometheusmetrics
 
 import (
-	"fmt"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	kaiametrics "github.com/kaiachain/kaia/metrics"
+	"github.com/kaiachain/kaia/log"
+	"github.com/kaiachain/kaia/metrics"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/rcrowley/go-metrics"
 )
 
-// PrometheusConfig provides a container with config parameters for the Prometheus Exporter
+var logger = log.NewModuleLogger(log.Metrics)
 
+// reading identifies one reading of one instrument.
+type reading struct {
+	name       string // registry name of the instrument plus any timer suffix
+	instrument string
+}
+
+// series is the decision taken for one reading.
+type series struct {
+	reading
+	desc *prometheus.Desc // nil when the reading is not published
+	born uint64           // publication that first saw the reading
+}
+
+// PrometheusConfig is a Prometheus collector for the node metrics of a registry.
+// Every scrape returns the snapshot of the last publication.
 type PrometheusConfig struct {
-	namespace     string
-	Registry      metrics.Registry // Registry to be exported
-	subsystem     string
-	promRegistry  prometheus.Registerer // Prometheus registry
-	FlushInterval time.Duration         // interval to update prom metrics
-	gauges        map[string]prometheus.Gauge
+	Registry             *metrics.Registry
+	FlushInterval        time.Duration
+	namespace, subsystem string
+	mu                   sync.Mutex
+	series               map[reading]*series
+	owners               map[string]*series // by Prometheus series name
+	publication          uint64
+	published            atomic.Pointer[[]prometheus.Metric]
 }
 
-// NewPrometheusProvider returns a Provider that produces Prometheus metrics.
-// Namespace and subsystem are applied to all produced metrics.
-func NewPrometheusProvider(r metrics.Registry, namespace string, subsystem string, promRegistry prometheus.Registerer,
-	FlushInterval time.Duration,
-) *PrometheusConfig {
-	return &PrometheusConfig{
-		namespace:     namespace,
-		subsystem:     subsystem,
+func NewPrometheusProvider(r *metrics.Registry, namespace, subsystem string, target prometheus.Registerer, interval time.Duration) *PrometheusConfig {
+	c := &PrometheusConfig{
 		Registry:      r,
-		promRegistry:  promRegistry,
-		FlushInterval: FlushInterval,
-		gauges:        make(map[string]prometheus.Gauge),
+		FlushInterval: interval,
+		namespace:     metrics.FlattenName(namespace),
+		subsystem:     metrics.FlattenName(subsystem),
+		series:        make(map[reading]*series),
+		owners:        make(map[string]*series),
+	}
+	target.MustRegister(c)
+	return c
+}
+
+// reserved owns the series names given to Reserve.
+var reserved = &series{reading: reading{instrument: "(another collector)"}}
+
+// Reserve marks series names that another collector publishes on the same
+// registerer. A node metric that would produce one of them is logged and left
+// out, like any other collision. Call it before the first publication.
+func (c *PrometheusConfig) Reserve(seriesNames ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, name := range seriesNames {
+		c.owners[name] = reserved
 	}
 }
 
-func (c *PrometheusConfig) flattenKey(key string) string {
-	key = strings.Replace(key, " ", "_", -1)
-	key = strings.Replace(key, ".", "_", -1)
-	key = strings.Replace(key, "-", "_", -1)
-	key = strings.Replace(key, "=", "_", -1)
-	key = strings.Replace(key, "/", "_", -1)
-	return key
-}
+// Describe sends no descriptors, because metrics are also registered at run time.
+func (*PrometheusConfig) Describe(chan<- *prometheus.Desc) {}
 
-func (c *PrometheusConfig) gaugeFromNameAndValue(name string, val float64) {
-	key := fmt.Sprintf("%s_%s_%s", c.namespace, c.subsystem, name)
-	g, ok := c.gauges[key]
-	if !ok {
-		g = prometheus.NewGauge(prometheus.GaugeOpts{
-			Namespace: c.flattenKey(c.namespace),
-			Subsystem: c.flattenKey(c.subsystem),
-			Name:      c.flattenKey(name),
-			Help:      name,
-		})
-		c.promRegistry.MustRegister(g)
-		c.gauges[key] = g
+func (c *PrometheusConfig) Collect(out chan<- prometheus.Metric) {
+	if published := c.published.Load(); published != nil {
+		for _, metric := range *published {
+			out <- metric
+		}
 	}
-	g.Set(val)
 }
 
 func (c *PrometheusConfig) UpdatePrometheusMetrics() {
 	for range time.Tick(c.FlushInterval) {
-		c.UpdatePrometheusMetricsOnce()
-		kaiametrics.ResetMaxGauges()
+		c.publish(true)
 	}
 }
 
-var (
-	pv     = []float64{0.5, 0.75, 0.95, 0.99, 0.999, 0.9999}
-	pv_str = []string{"_0_5", "_0_75", "_0_95", "_0_99", "_0_999", "_0_9999"}
-)
+// UpdatePrometheusMetricsOnce publishes the current readings without ending
+// the interval of the hybrid timer maxima.
+func (c *PrometheusConfig) UpdatePrometheusMetricsOnce() error { c.publish(false); return nil }
 
-func (c *PrometheusConfig) UpdatePrometheusMetricsOnce() error {
-	c.Registry.Each(func(name string, i interface{}) {
-		switch metric := i.(type) {
-		case metrics.Counter:
-			c.gaugeFromNameAndValue(name, float64(metric.Count()))
-		case metrics.Gauge:
-			c.gaugeFromNameAndValue(name, float64(metric.Value()))
-		case metrics.GaugeFloat64:
-			c.gaugeFromNameAndValue(name, float64(metric.Value()))
-		case metrics.Histogram:
-			samples := metric.Snapshot().Sample().Values()
-			if len(samples) > 0 {
-				lastSample := samples[len(samples)-1]
-				c.gaugeFromNameAndValue(name, float64(lastSample))
-			}
-		case metrics.Meter:
-			lastSample := metric.Snapshot().Rate1()
-			c.gaugeFromNameAndValue(name, float64(lastSample))
-		case metrics.Timer:
-			// use mean as a default export value of metrics.Timer
-			c.gaugeFromNameAndValue(name, metric.Mean())
-			// also retrieve and export percentiles
-			ps := metric.Percentiles(pv)
-			for i := range pv {
-				c.gaugeFromNameAndValue(name+pv_str[i], ps[i])
-			}
+// publish replaces the published snapshot. Every sample in it has a valid
+// series name that is unique within this collector.
+func (c *PrometheusConfig) publish(endInterval bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.publication++
+	var readings []metrics.Reading
+	if endInterval {
+		readings = c.Registry.EndInterval()
+	} else {
+		readings = c.Registry.Snapshot()
+	}
+	// Decide on every new reading before emitting any, because a new reading
+	// can take a series from another reading of the same publication.
+	for _, r := range readings {
+		if id := (reading{r.Name, r.Instrument}); c.series[id] == nil {
+			c.admit(id)
 		}
-	})
-	return nil
+	}
+	samples := make([]prometheus.Metric, 0, len(readings))
+	for _, r := range readings {
+		if desc := c.series[reading{r.Name, r.Instrument}].desc; desc != nil {
+			samples = append(samples, prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, r.Value))
+		}
+	}
+	c.published.Store(&samples)
+}
+
+// admit decides once whether a new reading gets a series. A name that is not
+// a valid Prometheus name is logged and left out. So is a reading whose series
+// name is owned by a reading of another instrument: two registry names that
+// flatten to one name, or a timer percentile and a metric named like it.
+func (c *PrometheusConfig) admit(id reading) {
+	s := &series{reading: id, born: c.publication}
+	c.series[id] = s
+	// A digit-leading component is valid when the namespace supplies the first character.
+	fqName := prometheus.BuildFQName(c.namespace, c.subsystem, metrics.FlattenName(id.name))
+	desc := prometheus.NewDesc(fqName, id.name, nil, nil)
+	if _, err := prometheus.NewConstMetric(desc, prometheus.GaugeValue, 0); err != nil {
+		logger.Error("Metric cannot be exported to Prometheus", "name", id.name, "series", fqName, "err", err)
+		return
+	}
+	if owner := c.owners[fqName]; owner != nil {
+		// The registry is read in map order. Among readings that are new in
+		// one publication the smaller name wins, then the smaller instrument
+		// name, so that every restart keeps the same one.
+		if owner.born != c.publication || owner.name < id.name || (owner.name == id.name && owner.instrument < id.instrument) {
+			logger.Error("Metric names collide in Prometheus, dropping one", "series", fqName, "dropped", id.instrument, "kept", owner.instrument)
+			return
+		}
+		logger.Error("Metric names collide in Prometheus, dropping one", "series", fqName, "dropped", owner.instrument, "kept", id.instrument)
+		owner.desc = nil
+	}
+	s.desc = desc
+	c.owners[fqName] = s
 }

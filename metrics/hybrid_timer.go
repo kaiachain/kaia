@@ -21,66 +21,50 @@ package metrics
 import (
 	"sync"
 	"time"
-
-	"github.com/rcrowley/go-metrics"
 )
 
 const gaugeSuffix = "/maxgauge"
 
-var (
-	mu     sync.Mutex
-	gauges = make(map[string]metrics.Gauge)
-)
+// maxGauges holds, for each name, the first hybrid gauge registered under it
+// in any registry. These are the gauges a periodic publication zeroes.
+var maxGauges = struct {
+	sync.Mutex
+	byName map[string]*Gauge
+}{byName: make(map[string]*Gauge)}
 
-// ResetMaxGauges sets the value of registered gauges to 0.
-func ResetMaxGauges() {
-	mu.Lock()
-	defer mu.Unlock()
-	for _, g := range gauges {
-		g.Update(0)
-	}
-}
-
-// registerHybridGauge registers the given metric under the given name.
-// It returns a DuplicateMetric if a metric by the given name is already registered.
-func registerHybridGauge(name string, g metrics.Gauge) {
-	mu.Lock()
-	defer mu.Unlock()
-
-	if _, exist := gauges[name]; exist {
-		return
-	}
-	gauges[name] = g
-}
-
-// HybridTimer holds both metrics.Meter and metrics.Gauge to track
+// HybridTimer holds both *Meter and *Gauge to track
 // meter-wise value and temporal maximum value during the certain period.
 type HybridTimer interface {
 	Update(d time.Duration)
 }
 
 type hybridTimer struct {
-	m metrics.Meter
-	g metrics.Gauge
+	m *Meter
+	g *Gauge
 }
 
 // NewRegisteredHybridTimer constructs and registers a new HybridTimer.
 // `name` is used by meter and `name`+"/maxgauge" is used by gauge.
-func NewRegisteredHybridTimer(name string, r metrics.Registry) HybridTimer {
-	meter := metrics.NewRegisteredMeter(name, r)
+func NewRegisteredHybridTimer(name string, r *Registry) HybridTimer {
+	meter := NewRegisteredMeter(name, r)
 	gaugeName := name + gaugeSuffix
 
-	g := metrics.NewRegisteredGauge(gaugeName, r)
-	registerHybridGauge(gaugeName, g)
+	g := NewRegisteredGauge(gaugeName, r)
+	maxGauges.Lock()
+	if _, exists := maxGauges.byName[gaugeName]; !exists {
+		maxGauges.byName[gaugeName] = g
+	}
+	maxGauges.Unlock()
 	return &hybridTimer{m: meter, g: g}
 }
 
 // Update updates the value of meter and gauge.
-// The value of gauge is updated only if the current value
-// is greater than the current value.
+// The gauge is raised only if d is greater than its current value.
 func (mg *hybridTimer) Update(d time.Duration) {
-	if mg.g.Value() < int64(d) {
-		mg.g.Update(int64(d))
+	for old := mg.g.Value(); old < int64(d); old = mg.g.Value() {
+		if mg.g.value.CompareAndSwap(old, int64(d)) {
+			break
+		}
 	}
 	mg.m.Mark(int64(d))
 }
