@@ -28,6 +28,7 @@ import (
 	"github.com/kaiachain/kaia/log"
 	"github.com/kaiachain/kaia/params"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRebalanceTreasury_EOA(t *testing.T) {
@@ -52,17 +53,15 @@ func TestRebalanceTreasury_EOA(t *testing.T) {
 	}()
 
 	optsOwner := bind.NewKeyedTransactor(validator.Keys[0])
+	// Fixed gas skips estimation, so all setup txs are queued at once instead of one block per step.
+	optsOwner.GasLimit = 10000000
 	transactor := backends.NewBlockchainContractBackend(node.BlockChain(), node.TxPool().(*blockchain.TxPool), nil)
-	// We need to wait for the following contract executions to be processed, so let's have enough number of blocks
+	chain := node.BlockChain().(*blockchain.BlockChain)
 	targetBlockNum := new(big.Int).Add(node.BlockChain().CurrentBlock().Number(), big.NewInt(4))
 
-	contractAddr, tx, contract, err := rebalance.DeployTreasuryRebalance(optsOwner, transactor, targetBlockNum)
+	contractAddr, _, contract, err := rebalance.DeployTreasuryRebalance(optsOwner, transactor, targetBlockNum)
 	if err != nil {
 		t.Fatal(err)
-	}
-	receipt := waitReceipt(node.BlockChain().(*blockchain.BlockChain), tx.Hash())
-	if receipt == nil {
-		t.Fatal("timeout")
 	}
 
 	// set kip103 hardfork config
@@ -107,29 +106,26 @@ func TestRebalanceTreasury_EOA(t *testing.T) {
 	}
 
 	// initialized -> registered
-	if tx, err = contract.FinalizeRegistration(optsOwner); err != nil {
+	if _, err := contract.FinalizeRegistration(optsOwner); err != nil {
 		t.Fatal(err)
-	}
-	// Should wait for this tx to be processed, or next tx will be failed when estimating gas
-	receipt = waitReceipt(node.BlockChain().(*blockchain.BlockChain), tx.Hash())
-	if receipt == nil {
-		t.Fatal("timeout")
 	}
 
 	// approve
-	if tx, err = contract.Approve(optsOwner, validator.GetAddr()); err != nil {
+	if _, err := contract.Approve(optsOwner, validator.GetAddr()); err != nil {
 		t.Fatal(err)
-	}
-	// Should wait for this tx to be processed, or next tx will be failed when estimating gas
-	receipt = waitReceipt(node.BlockChain().(*blockchain.BlockChain), tx.Hash())
-	if receipt == nil {
-		t.Fatal("timeout")
 	}
 
 	// registered -> approved
-	if _, err := contract.FinalizeApproval(optsOwner); err != nil {
+	tx, err := contract.FinalizeApproval(optsOwner)
+	if err != nil {
 		t.Fatal(err)
 	}
+	require.NotNil(t, waitReceipt(chain, tx.Hash()), "timeout")
+	_, _, minedAt, _ := chain.GetTxAndLookupInfo(tx.Hash())
+	require.LessOrEqual(t, minedAt, targetBlockNum.Uint64(), "setup must be mined by the target block")
+	status, err := contract.Status(&bind.CallOpts{})
+	require.NoError(t, err)
+	require.Equal(t, uint8(2), status, "contract should be Approved")
 
 	header := waitBlock(node.BlockChain(), targetBlockNum.Uint64())
 	if header == nil {
