@@ -150,7 +150,7 @@ func (e *DefaultExecutor) Execute(txs *types.TransactionsByPriceAndNonce, mux *e
 // speculative execution of a received pre-prepare block.
 //
 // Delegates to the same Process() that InsertChain uses. This runs
-// InitializeState + ApplyTransaction×N + FinalizeState in one call,
+// InitializeState + ApplyTransaction×N + the state part of FinalizeState,
 // producing results identical to the normal block insertion path.
 // The caller must NOT call FinalizeState separately.
 func (e *DefaultExecutor) ProcessBlock(ctx context.Context, txs []*types.Transaction) (*consensus.ExecutionResult, error) {

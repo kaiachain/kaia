@@ -105,10 +105,11 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	processStats.AfterApplyTxs = time.Now()
 
 	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards).
-	// Block assembly is skipped: insertion/speculative paths never use the assembled block.
-	if err := p.finalizeStateRoot(header, statedb, block.Transactions(), receipts); err != nil {
+	// No block is assembled: the block validator compares the roots and the bloom with the header.
+	if err := p.finalizeStateModules(header, statedb, block.Transactions(), receipts); err != nil {
 		return nil, nil, 0, nil, processStats, err
 	}
+	statedb.IntermediateRoot(true)
 	processStats.AfterFinalize = time.Now()
 
 	return receipts, allLogs, *usedGas, internalTxTraces, processStats, nil
@@ -144,14 +145,16 @@ func (p *StateProcessor) FinalizeState(header *types.Header, statedb *state.Stat
 
 	// Derive roots/bloom concurrently with state-root hashing; txs/receipts are
 	// immutable here. number is passed in so the goroutine never reads header,
-	// whose Root field IntermediateRoot writes concurrently.
+	// whose Root field is assigned in the meantime.
 	var (
 		txRoot, receiptRoot common.Hash
 		bloom               types.Bloom
+		panicked            any
 		derived             = make(chan struct{})
 	)
 	go func(number *big.Int) {
 		defer close(derived)
+		defer func() { panicked = recover() }()
 		if len(txs) > 0 {
 			txRoot = types.DeriveTransactionsRoot(txs, number)
 		}
@@ -160,22 +163,18 @@ func (p *StateProcessor) FinalizeState(header *types.Header, statedb *state.Stat
 			bloom = types.CreateBloom(receipts)
 		}
 	}(header.Number)
+	// Do not leave the goroutine behind if IntermediateRoot panics.
+	defer func() { <-derived }()
 
 	header.Root = statedb.IntermediateRoot(true)
 	<-derived
+	if panicked != nil {
+		// Panic here, where the caller can recover.
+		panic(panicked)
+	}
 
 	// Assemble and return the final block for sealing
 	return types.NewBlockWithRoots(header, txs, receipts, txRoot, receiptRoot, bloom), nil
-}
-
-// finalizeStateRoot is FinalizeState without block assembly, for callers that
-// only need the post-block state and header root (Process).
-func (p *StateProcessor) finalizeStateRoot(header *types.Header, statedb *state.StateDB, txs []*types.Transaction, receipts types.Receipts) error {
-	if err := p.finalizeStateModules(header, statedb, txs, receipts); err != nil {
-		return err
-	}
-	header.Root = statedb.IntermediateRoot(true)
-	return nil
 }
 
 func (p *StateProcessor) finalizeStateModules(header *types.Header, statedb *state.StateDB, txs []*types.Transaction, receipts types.Receipts) error {

@@ -35,9 +35,9 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestNewBlockWithRootsMatchesNewBlock guards the consensus-critical invariant
-// that NewBlockWithRoots (fed precomputed roots) produces a header byte-identical
-// to NewBlock for every empty/non-empty combination of txs and receipts.
+// NewBlockWithRoots makes the same header as NewBlock, with and without transactions
+// and receipts. The stub root depends on the length of the list, so the two lists have
+// different lengths.
 func TestNewBlockWithRootsMatchesNewBlock(t *testing.T) {
 	// Stub the derivesha hooks (normally wired by the derivesha subpackage);
 	// both constructors use the same pointers, so equivalence still holds.
@@ -67,11 +67,12 @@ func TestNewBlockWithRootsMatchesNewBlock(t *testing.T) {
 		rs := make(Receipts, n)
 		for i := 0; i < n; i++ {
 			rs[i] = NewReceipt(ReceiptStatusSuccessful, common.Hash{byte(i)}, 21000)
+			rs[i].Logs = []*Log{{Address: common.Address{byte(i + 1)}}}
 		}
 		return rs
 	}
 
-	for _, tc := range []struct{ nTx, nRcpt int }{{0, 0}, {3, 0}, {0, 3}, {3, 3}} {
+	for _, tc := range []struct{ nTx, nRcpt int }{{0, 0}, {3, 0}, {0, 3}, {2, 3}} {
 		txs, receipts := mkTxs(tc.nTx), mkReceipts(tc.nRcpt)
 		h := &Header{Number: num}
 		want := NewBlock(h, txs, receipts)

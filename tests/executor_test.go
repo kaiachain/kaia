@@ -127,8 +127,8 @@ func TestProcessBlock_MatchesInsertChain(t *testing.T) {
 	require.Equal(t, len(txs), len(block.Transactions()), "all txs should be included")
 
 	// --- 3. Speculative execution (validator path) ---
-	// ProcessBlock delegates to Process() internally, which includes
-	// FinalizeState. Do NOT call FinalizeState separately.
+	// ProcessBlock delegates to Process() internally, which includes the
+	// state part of FinalizeState. Do NOT call FinalizeState separately.
 	parent := bcdata.bc.CurrentBlock()
 	parentState, err := bcdata.bc.PrunableStateAt(parent.Root(), parent.NumberU64())
 	require.NoError(t, err)
