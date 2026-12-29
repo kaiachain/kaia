@@ -46,6 +46,7 @@ import (
 	"github.com/kaiachain/kaia/log"
 	"github.com/kaiachain/kaia/networks/p2p"
 	"github.com/kaiachain/kaia/networks/rpc"
+	"github.com/kaiachain/kaia/params"
 )
 
 const (
@@ -120,7 +121,8 @@ type backend struct {
 	commitCh          chan *types.Result
 	proposedBlockHash common.Hash
 	sealMu            sync.Mutex
-	sealSkippedNum    uint64
+	sealSkippedNum    uint64 // block number that was committed before its Seal started (0 = none)
+	sealNum           uint64 // block number of the Seal waiting on commitCh
 
 	// P2P message caching
 	broadcaster    consensus.Broadcaster
@@ -130,7 +132,6 @@ type backend struct {
 
 	// Kaiax modules
 	valsetModule valset.ValsetModule
-	govModule    gov.GovModule
 	vrankModule  vrank.VRankModule
 
 	// VRank relay of accepted PRE-PREPAREs (see vrank.go).
@@ -146,9 +147,8 @@ type backend struct {
 // consensus.Engine implementation
 // ---------------------------------------------------------------------------
 
-func (b *backend) RegisterKaiaxModules(mGov gov.GovModule, mValset valset.ValsetModule) {
+func (b *backend) RegisterKaiaxModules(_ gov.GovModule, mValset valset.ValsetModule) {
 	b.valsetModule = mValset
-	b.govModule = mGov
 }
 
 func (b *backend) RegisterVRankModule(m vrank.VRankModule) { b.vrankModule = m }
@@ -229,13 +229,17 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 			return
 		}
 
-		if err := b.executor.ResetWithState(statedb, header); err != nil {
+		// Two builds can overlap when a new height starts while the previous
+		// one is still executing. Each build uses its own executor, so that
+		// one cannot finalize with the state or the header of the other.
+		executor := b.executor.Clone()
+		if err := executor.ResetWithState(statedb, header); err != nil {
 			resultCh <- nil
 			return
 		}
 
 		executeStart := time.Now()
-		result, err := b.executor.Execute(txs, mux)
+		result, err := executor.Execute(txs, mux)
 		if err != nil {
 			resultCh <- nil
 			return
@@ -243,7 +247,7 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 		result.ExecuteTime = time.Since(executeStart)
 
 		finalizeStart := time.Now()
-		block, err := b.executor.FinalizeState(result)
+		block, err := executor.FinalizeState(result)
 		if err != nil {
 			resultCh <- nil
 			return
@@ -436,7 +440,7 @@ func (b *backend) seal(block *types.Block) (*types.Block, error) {
 	if commitCh == nil {
 		return nil, nil
 	}
-	defer b.cleanupSealState()
+	defer b.cleanupSealState(commitCh)
 
 	go b.eventMux.Post(requestEvent{Proposal: block})
 
@@ -482,6 +486,8 @@ func (b *backend) updateBlock(block *types.Block) (*types.Block, error) {
 	return block.WithSeal(header), nil
 }
 
+// initSealState returns the channel that a Seal waits on, or nil if the Seal
+// has nothing to wait for.
 func (b *backend) initSealState(number uint64, blockHash common.Hash) chan *types.Result {
 	b.sealMu.Lock()
 	defer b.sealMu.Unlock()
@@ -489,14 +495,29 @@ func (b *backend) initSealState(number uint64, blockHash common.Hash) chan *type
 		b.sealSkippedNum = 0
 		return nil
 	}
+	if b.commitCh != nil {
+		// A Seal for an older block that starts late leaves the current one alone.
+		if number < b.sealNum {
+			return nil
+		}
+		// Release the previous Seal, which waits forever if this node never
+		// commits its block itself.
+		close(b.commitCh)
+	}
+	b.sealNum = number
 	b.proposedBlockHash = blockHash
 	b.commitCh = make(chan *types.Result, 1)
 	return b.commitCh
 }
 
-func (b *backend) cleanupSealState() {
+// cleanupSealState clears the state of the Seal that waited on commitCh, unless
+// a newer Seal has replaced it.
+func (b *backend) cleanupSealState(commitCh chan *types.Result) {
 	b.sealMu.Lock()
 	defer b.sealMu.Unlock()
+	if b.commitCh != nil && b.commitCh != commitCh {
+		return
+	}
 	b.proposedBlockHash = common.Hash{}
 	b.commitCh = nil
 }
@@ -513,29 +534,69 @@ func (b *backend) verify(proposal bft.Proposal) (time.Duration, error) {
 	if b.chain.HasBadBlock(block.Hash()) {
 		return 0, blockchain.ErrBlacklistedHash
 	}
-	txnHash := types.DeriveTransactionsRoot(block.Transactions(), block.Number())
-	if txnHash != block.Header().TxHash {
-		return 0, errors.New("kaiabft: mismatch transaction hashes")
+	if err := b.verifyBody(block); err != nil {
+		return 0, err
 	}
-	for _, tx := range block.Transactions() {
-		if tx.Type() == types.TxTypeEthereumBlob {
-			sidecar := tx.BlobTxSidecar()
-			if sidecar == nil {
-				return 0, errors.New("kaiabft: no blob sidecar for blob tx")
-			}
-			if err := sidecar.ValidateWithBlobHashes(tx.BlobHashes()); err != nil {
-				return 0, err
-			}
+	// The block hash does not cover the committed seals. After the Permissionless
+	// fork istanbul refuses a proposal that already has some.
+	if b.isPermissionlessAt(block.NumberU64()) {
+		_, seals, err := b.sealer.RawSeals(block.Header())
+		if err != nil {
+			return 0, err
+		}
+		if len(seals) != 0 {
+			return 0, consensus.ErrInvalidCommittedSeals
 		}
 	}
-	err := b.chain.ValidateHeader(block.Header())
-	if err == nil || err.Error() == "zero committed seals" {
+	// A proposal has no committed seals yet. ValidateProposalHeader applies every
+	// other header rule.
+	err := b.chain.ValidateProposalHeader(block.Header())
+	if err == nil {
 		return 0, nil
 	}
 	if err == consensus.ErrFutureBlock {
 		return time.Until(time.Unix(block.Header().Time.Int64(), 0)), consensus.ErrFutureBlock
 	}
 	return 0, err
+}
+
+// verifyBody checks the size, the transaction root, the gas prices and the blobs of a
+// proposal.
+func (b *backend) verifyBody(block *types.Block) error {
+	// check EIP-7934 RLP-encoded block size cap
+	if b.chain.Config().IsOsakaForkEnabled(block.Number()) && block.Size() > params.MaxBlockSize {
+		return blockchain.ErrBlockOversized
+	}
+	header := block.Header()
+	txnHash := types.DeriveTransactionsRoot(block.Transactions(), block.Number())
+	if txnHash != header.TxHash {
+		return errors.New("kaiabft: mismatch transaction hashes")
+	}
+	baseFee := header.BaseFee
+	var blobs int
+	for _, tx := range block.Transactions() {
+		if baseFee != nil && baseFee.Cmp(tx.GasPrice()) > 0 {
+			return fmt.Errorf("invalid GasPrice: txHash %x, GasPrice %d, BaseFee %d", tx.Hash(), tx.GasPrice(), baseFee)
+		}
+		blobs += len(tx.BlobHashes())
+		if tx.Type() == types.TxTypeEthereumBlob {
+			sidecar := tx.BlobTxSidecar()
+			if sidecar == nil {
+				return errors.New("kaiabft: no blob sidecar for blob tx")
+			}
+			if err := sidecar.ValidateWithBlobHashes(tx.BlobHashes()); err != nil {
+				return err
+			}
+		}
+	}
+	if header.BlobGasUsed != nil {
+		if want := *header.BlobGasUsed / params.BlobTxBlobGasPerBlob; uint64(blobs) != want {
+			return fmt.Errorf("blob gas used mismatch (header %v, calculated %v)", *header.BlobGasUsed, blobs*params.BlobTxBlobGasPerBlob)
+		}
+	} else if blobs > 0 {
+		return errors.New("data blobs present in block body")
+	}
+	return nil
 }
 
 func (b *backend) commit(proposal bft.Proposal, seals [][]byte) error {
@@ -562,10 +623,14 @@ func (b *backend) commit(proposal bft.Proposal, seals [][]byte) error {
 		b.sealMu.Unlock()
 		return nil
 	}
+	// Release the waiting Seal. A Seal for this block that has not started yet
+	// returns at once.
+	number := proposal.Number().Uint64()
 	if b.commitCh != nil {
 		b.commitCh <- nil
-	} else {
-		b.sealSkippedNum = proposal.Number().Uint64()
+	}
+	if b.commitCh == nil || number > b.sealNum {
+		b.sealSkippedNum = number
 	}
 	b.sealMu.Unlock()
 
@@ -645,8 +710,33 @@ func (b *backend) hasBadProposal(hash common.Hash) bool {
 	return b.chain.HasBadBlock(hash)
 }
 
-func (b *backend) hasProposal(hash common.Hash, number *big.Int) bool {
-	return b.chain.GetHeader(hash, number.Uint64()) != nil
+// proposalRound returns the round stored in the matching block, and whether
+// the block exists.
+func (b *backend) proposalRound(hash common.Hash, number *big.Int) (byte, bool) {
+	header := b.chain.GetHeader(hash, number.Uint64())
+	if header == nil {
+		return 0, false
+	}
+	round, err := b.sealer.Round(header)
+	if err != nil {
+		return 0, false
+	}
+	return round, true
+}
+
+// isPermissionlessAt reports whether the Permissionless fork is enabled at num.
+func (b *backend) isPermissionlessAt(num uint64) bool {
+	return b.chain.Config().IsPermissionlessForkEnabled(new(big.Int).SetUint64(num))
+}
+
+// committedSealPreimage returns what a COMMIT seal for (view, digest) signs:
+// the digest and the COMMIT code, followed by the round after the
+// Permissionless fork.
+func (b *backend) committedSealPreimage(view *bft.View, digest common.Hash) []byte {
+	if b.isPermissionlessAt(view.Sequence.Uint64()) {
+		return istanbul.PrepareCommittedSealWithRound(digest, byte(view.Round.Uint64()))
+	}
+	return istanbul.PrepareCommittedSeal(digest)
 }
 
 // ---------------------------------------------------------------------------
@@ -673,9 +763,4 @@ type backlogEvent struct {
 
 type timeoutEvent struct {
 	nextView *bft.View
-}
-
-// isPermissionlessAt reports whether the permissionless fork is enabled at num.
-func (b *backend) isPermissionlessAt(num uint64) bool {
-	return b.chain.Config().IsPermissionlessForkEnabled(new(big.Int).SetUint64(num))
 }

@@ -79,7 +79,7 @@ func TestWireRejectsPostForkRecovery(t *testing.T) {
 	b, key := newTestBackend(t, &fakeChain{cfg: permissionlessConfig()})
 	view := &bft.View{Sequence: big.NewInt(10), Round: big.NewInt(1)}
 	block := newEmptyBlock(10, common.Hash{1})
-	seal, err := crypto.Sign(crypto.Keccak256(block.Hash().Bytes()), key)
+	seal, err := crypto.Sign(crypto.Keccak256(b.committedSealPreimage(view, block.Hash())), key)
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		code    uint64
