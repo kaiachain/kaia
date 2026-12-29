@@ -21,13 +21,13 @@ import (
 	"math"
 	"math/big"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/common/prque"
 	"github.com/kaiachain/kaia/consensus"
 	"github.com/kaiachain/kaia/consensus/bft"
+	"github.com/kaiachain/kaia/consensus/istanbul"
 	"github.com/kaiachain/kaia/event"
 	"github.com/kaiachain/kaia/kaiax/valset"
 )
@@ -53,13 +53,12 @@ var (
 	errNotFromProposer     = errors.New("message does not come from proposer")
 	errNotFromCommittee    = errors.New("message does not come from committee")
 	errInconsistentSubject = errors.New("inconsistent subjects")
-	errUnauthorizedAddress = errors.New("unauthorized address")
 	errIgnored             = errors.New("ignored")
 )
 
 // machine implements the single-runloop BFT state machine.
-// All state mutations happen inside runLoop; external goroutines communicate
-// exclusively via the event mux channels.
+// The event loop owns the state, and other goroutines reach it only through the
+// event mux. start sets the first round before the loop runs.
 type machine struct {
 	b *backend
 
@@ -69,7 +68,7 @@ type machine struct {
 	chainHead  *event.TypeMuxSubscription
 	wg         sync.WaitGroup
 
-	// Current round state — only accessed by runLoop
+	// Current round state
 	sequence *big.Int
 	round    *big.Int
 	state    uint64
@@ -84,7 +83,6 @@ type machine struct {
 	qualified            *valset.AddressSet
 	committee            *valset.AddressSet
 	proposer             common.Address
-	committeeSize        uint64
 	requiredMessageCount int
 	f                    int
 
@@ -97,18 +95,13 @@ type machine struct {
 
 	// Round change
 	roundChangeSets map[uint64]*messageSet
-	roundChangesMu  sync.Mutex
 
-	// Timer
-	roundChangeTimer atomic.Value // *time.Timer
-
-	// Future preprepare retry timer
-	futurePreprepareTimer *time.Timer
+	// Timers
+	roundChangeTimer      *time.Timer
+	futurePreprepareTimer *time.Timer // retries a proposal with a future timestamp
 
 	// Consensus timing
 	consensusTimestamp time.Time
-
-	metrics *bft.CoreMetrics
 }
 
 func newMachine(b *backend) *machine {
@@ -116,7 +109,6 @@ func newMachine(b *backend) *machine {
 		b:               b,
 		backlogs:        make(map[common.Address]*prque.Prque),
 		roundChangeSets: make(map[uint64]*messageSet),
-		metrics:         bft.NewCoreMetrics("consensus/istanbul/core"),
 	}
 }
 
@@ -124,7 +116,7 @@ func newMachine(b *backend) *machine {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-func (m *machine) start() error {
+func (m *machine) start() {
 	m.events = m.b.eventMux.Subscribe(
 		requestEvent{},
 		messageEvent{},
@@ -137,11 +129,9 @@ func (m *machine) start() error {
 
 	m.wg.Add(1)
 	go m.runLoop()
-	return nil
 }
 
 func (m *machine) stop() {
-	m.stopTimer()
 	m.events.Unsubscribe()
 	m.timeoutSub.Unsubscribe()
 	m.chainHead.Unsubscribe()
@@ -154,6 +144,8 @@ func (m *machine) stop() {
 
 func (m *machine) runLoop() {
 	defer func() {
+		// The loop owns the timers, and its last handler may still set one.
+		m.stopTimer()
 		m.sequence = nil
 		m.wg.Done()
 	}()
@@ -174,15 +166,15 @@ func (m *machine) runLoop() {
 					m.b.gossipSubPeer(e.Hash, e.Payload)
 				}
 			case backlogEvent:
-				if m.qualified != nil && !m.qualified.Contains(e.src) {
+				if m.qualified == nil || !m.qualified.Contains(e.src) {
 					continue
 				}
 				if err := m.handleCheckedMsg(e.msg, e.src); err == nil {
-					p, err := e.msg.Payload()
+					p, err := e.msg.PayloadForFork(m.b.isPermissionlessAt)
 					if err != nil {
 						continue
 					}
-					m.b.gossipSubPeer(e.Hash, p)
+					m.b.gossipSubPeer(e.msg.Hash, p)
 				}
 			}
 
@@ -212,25 +204,22 @@ func (m *machine) runLoop() {
 // ---------------------------------------------------------------------------
 
 func (m *machine) handleMsg(payload []byte) error {
-	msg := new(bft.Message)
-	if err := msg.FromPayload(payload, m.checkValidatorSignature); err != nil {
-		if m.b.nodetype == common.CONSENSUSNODE && err != errUnauthorizedAddress {
+	msg := new(wireMessage)
+	if err := msg.FromPayloadForFork(payload, m.b.isPermissionlessAt, m.checkValidatorSignature); err != nil {
+		if m.b.nodetype == common.CONSENSUSNODE && err != istanbul.ErrUnauthorizedAddress {
 			logger.Error("Failed to decode message from payload", "err", err)
 		}
 		return err
 	}
-	if m.qualified == nil || !m.qualified.Contains(msg.Address) {
-		return errUnauthorizedAddress
-	}
 	return m.handleCheckedMsg(msg, msg.Address)
 }
 
-func (m *machine) handleCheckedMsg(msg *bft.Message, src common.Address) error {
+func (m *machine) handleCheckedMsg(msg *wireMessage, src common.Address) error {
 	testBacklog := func(err error) error {
 		if err == errFutureMessage {
 			m.storeBacklog(msg, src)
-			lastProposal, _ := m.b.lastProposal()
-			if lastProposal != nil && lastProposal.Number().Cmp(m.sequence) >= 0 {
+			lastProposal := m.b.chain.CurrentBlock()
+			if lastProposal.Number().Cmp(m.sequence) >= 0 {
 				m.startNewRound(common.Big0)
 			}
 		}
@@ -273,7 +262,7 @@ func (m *machine) handleRequest(request *bft.Request) error {
 	return nil
 }
 
-func (m *machine) handlePreprepare(msg *bft.Message, src common.Address) error {
+func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 	var pp *bft.Preprepare
 	if err := msg.Decode(&pp); err != nil {
 		return bft.ErrInvalidMessage
@@ -286,7 +275,7 @@ func (m *machine) handlePreprepare(msg *bft.Message, src common.Address) error {
 				return getErr
 			}
 			if proposer == src && m.b.hasProposal(pp.Proposal.Hash(), pp.Proposal.Number()) {
-				m.sendCommitForOldBlock(pp.View, pp.Proposal.Hash(), pp.Proposal.ParentHash())
+				m.broadcastCommit(&bft.Subject{View: pp.View, Digest: pp.Proposal.Hash(), PrevHash: pp.Proposal.ParentHash()})
 				return nil
 			}
 		}
@@ -301,45 +290,44 @@ func (m *machine) handlePreprepare(msg *bft.Message, src common.Address) error {
 		if err == consensus.ErrFutureBlock {
 			m.stopFuturePreprepareTimer()
 			m.futurePreprepareTimer = time.AfterFunc(duration, func() {
-				m.b.eventMux.Post(backlogEvent{src: src, msg: msg, Hash: msg.Hash})
+				m.b.eventMux.Post(backlogEvent{src: src, msg: msg})
 			})
 		} else {
+			logger.Warn("Refused proposal", "err", err, "seq", pp.View.Sequence, "round", pp.View.Round,
+				"hash", pp.Proposal.Hash(), "from", src)
 			m.sendNextRoundChange("handlePreprepare: verification failure")
 		}
 		return err
 	}
 
-	if m.state == stateAcceptRequest {
-		if m.isHashLocked() {
-			header := m.preprepare.Proposal.Header()
-			m.b.sealer.WriteRound(header, m.currentView().Round.Int64())
-			m.preprepare.Proposal = m.preprepare.Proposal.WithSeal(header)
+	if m.isHashLocked() {
+		header := m.preprepare.Proposal.Header()
+		m.b.sealer.WriteRound(header, m.currentView().Round.Int64())
+		m.preprepare.Proposal = m.preprepare.Proposal.WithSeal(header)
 
-			if pp.Proposal.Hash() == m.lockedHash {
-				logger.Info("Received preprepare matching hash-locked proposal, moving to Prepared",
-					"seq", m.sequence, "round", m.round, "hash", pp.Proposal.Hash())
-				m.acceptPreprepare(pp)
-				m.setState(statePrepared)
-				m.sendCommit()
-			} else {
-				logger.Warn("[RC] Hash locked but received different proposal hash",
-					"seq", m.sequence, "round", m.round,
-					"locked", m.lockedHash, "received", pp.Proposal.Hash())
-				m.sendNextRoundChange("handlePreprepare: hash locked but different proposal")
-			}
-		} else {
-			logger.Debug("Accepted preprepare, moving to Preprepared",
-				"seq", m.sequence, "round", m.round, "from", src, "hash", pp.Proposal.Hash())
+		if pp.Proposal.Hash() == m.lockedHash {
+			logger.Info("Received preprepare matching hash-locked proposal, moving to Prepared",
+				"seq", m.sequence, "round", m.round, "hash", pp.Proposal.Hash())
 			m.acceptPreprepare(pp)
-			m.setState(statePreprepared)
-			m.sendPrepare()
+			m.setState(statePrepared)
+			m.sendCommit()
+		} else {
+			logger.Warn("[RC] Hash locked but received different proposal hash",
+				"seq", m.sequence, "round", m.round,
+				"locked", m.lockedHash, "received", pp.Proposal.Hash())
+			m.sendNextRoundChange("handlePreprepare: hash locked but different proposal")
 		}
+	} else {
+		logger.Debug("Accepted preprepare, moving to Preprepared",
+			"seq", m.sequence, "round", m.round, "from", src, "hash", pp.Proposal.Hash())
+		m.acceptPreprepare(pp)
+		m.setState(statePreprepared)
+		m.sendPrepare()
 	}
-
 	return nil
 }
 
-func (m *machine) handlePrepare(msg *bft.Message, src common.Address) error {
+func (m *machine) handlePrepare(msg *wireMessage, src common.Address) error {
 	var prepare *bft.Subject
 	if err := msg.Decode(&prepare); err != nil {
 		return bft.ErrInvalidMessage
@@ -375,7 +363,7 @@ func (m *machine) handlePrepare(msg *bft.Message, src common.Address) error {
 	return nil
 }
 
-func (m *machine) handleCommit(msg *bft.Message, src common.Address) error {
+func (m *machine) handleCommit(msg *wireMessage, src common.Address) error {
 	var commit *bft.Subject
 	if err := msg.Decode(&commit); err != nil {
 		return bft.ErrInvalidMessage
@@ -420,7 +408,7 @@ func (m *machine) handleCommit(msg *bft.Message, src common.Address) error {
 	return nil
 }
 
-func (m *machine) handleRoundChange(msg *bft.Message, _ common.Address) error {
+func (m *machine) handleRoundChange(msg *wireMessage, _ common.Address) error {
 	var rc *bft.Subject
 	if err := msg.Decode(&rc); err != nil {
 		return bft.ErrInvalidMessage
@@ -468,14 +456,12 @@ func (m *machine) handleRoundChange(msg *bft.Message, _ common.Address) error {
 }
 
 func (m *machine) handleTimeout(nextView *bft.View) {
-	if m.b.nodetype != common.CONSENSUSNODE {
+	if m.sequence == nil || m.b.nodetype != common.CONSENSUSNODE {
 		return
 	}
-	lastProposal, _ := m.b.lastProposal()
-	if lastProposal == nil {
-		logger.Error("[RC] Timeout but last proposal is nil", "nextView", nextView)
-		return
-	}
+	logger.Warn("[RC] Timeout fired", "nextView", nextView, "seq", m.sequence, "round", m.round, "proposer", m.proposer,
+		"preprepareNil", m.preprepare == nil, "prepares", m.prepares.Size(), "commits", m.commits.Size(), "state", stateNames[m.state])
+	lastProposal := m.b.chain.CurrentBlock()
 	if lastProposal.Number().Cmp(nextView.Sequence) >= 0 {
 		logger.Debug("[RC] Timeout outdated, chain already advanced",
 			"blockNumber", lastProposal.Number().Uint64(), "timeoutSeq", nextView.Sequence, "timeoutRound", nextView.Round)
@@ -505,7 +491,7 @@ func (m *machine) handleTimeout(nextView *bft.View) {
 }
 
 func (m *machine) handleChainHead() {
-	lastProposal, _ := m.b.lastProposal()
+	lastProposal := m.b.chain.CurrentBlock()
 	if lastProposal == nil || m.sequence == nil {
 		return
 	}
@@ -520,20 +506,15 @@ func (m *machine) handleChainHead() {
 
 func (m *machine) startNewRound(round *big.Int) {
 	roundChange := false
-	lastProposal, _ := m.b.lastProposal()
-
-	if lastProposal == nil {
-		logger.Error("Cannot start new round: last proposal is nil")
-		return
-	}
+	lastProposal := m.b.chain.CurrentBlock()
 
 	if m.sequence == nil {
 		logger.Debug("Starting initial round")
 	} else if lastProposal.Number().Cmp(m.sequence) >= 0 {
 		diff := new(big.Int).Sub(lastProposal.Number(), m.sequence)
-		m.metrics.Sequence.Mark(new(big.Int).Add(diff, common.Big1).Int64())
+		m.b.metrics.Sequence.Mark(new(big.Int).Add(diff, common.Big1).Int64())
 		if !m.consensusTimestamp.IsZero() {
-			m.metrics.ConsensusTime.Update(int64(time.Since(m.consensusTimestamp)))
+			m.b.metrics.ConsensusTime.Update(int64(time.Since(m.consensusTimestamp)))
 			m.consensusTimestamp = time.Time{}
 		}
 		logger.Debug("Chain advanced past our sequence, starting new sequence",
@@ -564,7 +545,7 @@ func (m *machine) startNewRound(round *big.Int) {
 	}
 
 	seq, r := newView.Sequence.Uint64(), newView.Round.Uint64()
-	qualified, committeeSet, proposer, committeeSize, required, fNum, err := m.getRoundCommitteeState(seq, r)
+	qualified, committeeSet, proposer, required, fNum, err := m.getRoundCommitteeState(seq, r)
 	if err != nil {
 		logger.Error("Failed to get round committee state", "err", err)
 		return
@@ -578,25 +559,19 @@ func (m *machine) startNewRound(round *big.Int) {
 	m.qualified = qualified
 	m.committee = committeeSet
 	m.proposer = proposer
-	m.committeeSize = committeeSize
 	m.requiredMessageCount = required
 	m.f = fNum
 
 	if !roundChange {
 		councilSize := int64(qualified.Len())
-		cs := int64(committeeSize)
+		cs := int64(committeeSet.Len())
 		if cs > councilSize {
 			cs = councilSize
 		}
-		m.metrics.CouncilSize.Update(councilSize)
-		m.metrics.CommitteeSize.Update(cs)
+		m.b.metrics.CouncilSize.Update(councilSize)
+		m.b.metrics.CommitteeSize.Update(cs)
 	}
-	m.metrics.CurrentRound.Update(m.round.Int64())
-	if m.isHashLocked() {
-		m.metrics.HashLock.Update(1)
-	} else {
-		m.metrics.HashLock.Update(0)
-	}
+	m.b.metrics.CurrentRound.Update(m.round.Int64())
 
 	if roundChange && m.isHashLocked() {
 		// Keep the locked preprepare and proposal.
@@ -608,9 +583,14 @@ func (m *machine) startNewRound(round *big.Int) {
 		m.preprepare = nil
 		m.lockedHash = common.Hash{}
 	}
+	if m.isHashLocked() {
+		m.b.metrics.HashLock.Update(1)
+	} else {
+		m.b.metrics.HashLock.Update(0)
+	}
 	m.prepares = newMessageSet(qualified)
 	m.commits = newMessageSet(qualified)
-	m.resetRoundChangeSets()
+	m.roundChangeSets = make(map[uint64]*messageSet)
 	m.waitingForRoundChange = false
 	m.state = stateAcceptRequest
 
@@ -635,7 +615,7 @@ func (m *machine) startNewRound(round *big.Int) {
 		"proposer", m.proposer, "isProposer", m.isProposer(),
 		"roundChange", roundChange, "quorum", m.requiredMessageCount, "f", m.f)
 	logger.Trace("New round committee", "round", newView.Round, "seq", newView.Sequence,
-		"qualifiedSize", m.qualified.Len(), "committeeSize", m.committeeSize)
+		"qualifiedSize", m.qualified.Len(), "committeeSize", m.committee.Len())
 }
 
 func (m *machine) catchUpRound(view *bft.View) {
@@ -643,36 +623,28 @@ func (m *machine) catchUpRound(view *bft.View) {
 	oldSeq := new(big.Int).Set(m.sequence)
 
 	if diff := new(big.Int).Sub(view.Round, m.round); diff.Sign() > 0 {
-		m.metrics.Round.Mark(diff.Int64())
+		m.b.metrics.Round.Mark(diff.Int64())
 	}
 
 	m.waitingForRoundChange = true
-	// Preserve lock state through round catch-up.
-	oldPreprepare := m.preprepare
-	oldLockedHash := m.lockedHash
-	oldPendingReq := m.pendingRequest
-
 	m.sequence = view.Sequence
 	m.round = view.Round
 	m.prepares = newMessageSet(m.qualified)
 	m.commits = newMessageSet(m.qualified)
 
-	if !common.EmptyHash(oldLockedHash) {
-		m.preprepare = oldPreprepare
-		m.lockedHash = oldLockedHash
-	} else {
+	// A valid lock and the pending request stay for the later round.
+	if !m.isHashLocked() {
 		m.preprepare = nil
-		m.lockedHash = common.Hash{}
+		m.unlockHash()
 	}
-	m.pendingRequest = oldPendingReq
 	m.clearRoundChangeSets(view.Round)
 	m.newRoundChangeTimer()
 
-	m.metrics.CurrentRound.Update(m.round.Int64())
+	m.b.metrics.CurrentRound.Update(m.round.Int64())
 	if m.isHashLocked() {
-		m.metrics.HashLock.Update(1)
+		m.b.metrics.HashLock.Update(1)
 	} else {
-		m.metrics.HashLock.Update(0)
+		m.b.metrics.HashLock.Update(0)
 	}
 
 	newProposer, err := m.b.valsetModule.GetProposer(view.Sequence.Uint64(), view.Round.Uint64())
@@ -682,7 +654,7 @@ func (m *machine) catchUpRound(view *bft.View) {
 	logger.Warn("[RC] Catch up round",
 		"oldRound", oldRound, "oldSeq", oldSeq, "oldProposer", m.proposer,
 		"newRound", view.Round, "newSeq", view.Sequence, "newProposer", newProposer,
-		"hashLocked", !common.EmptyHash(oldLockedHash))
+		"hashLocked", m.isHashLocked())
 }
 
 // ---------------------------------------------------------------------------
@@ -702,7 +674,7 @@ func (m *machine) sendPreprepare(request *bft.Request) {
 	if err != nil {
 		return
 	}
-	m.broadcastMsg(&bft.Message{
+	m.broadcastMsg(&wireMessage{
 		Hash: request.Proposal.ParentHash(),
 		Code: bft.MsgPreprepare,
 		Msg:  encoded,
@@ -721,7 +693,7 @@ func (m *machine) sendPrepare() {
 	if err != nil {
 		return
 	}
-	m.broadcastMsg(&bft.Message{
+	m.broadcastMsg(&wireMessage{
 		Hash: m.preprepare.Proposal.ParentHash(),
 		Code: bft.MsgPrepare,
 		Msg:  encoded,
@@ -739,16 +711,12 @@ func (m *machine) sendCommit() {
 	m.broadcastCommit(sub)
 }
 
-func (m *machine) sendCommitForOldBlock(view *bft.View, digest, prevHash common.Hash) {
-	m.broadcastCommit(&bft.Subject{View: view, Digest: digest, PrevHash: prevHash})
-}
-
 func (m *machine) broadcastCommit(sub *bft.Subject) {
 	encoded, err := bft.Encode(sub)
 	if err != nil {
 		return
 	}
-	m.broadcastMsg(&bft.Message{
+	m.broadcastMsg(&wireMessage{
 		Hash: sub.PrevHash,
 		Code: bft.MsgCommit,
 		Msg:  encoded,
@@ -780,7 +748,7 @@ func (m *machine) sendRoundChange(round *big.Int) {
 		Sequence: new(big.Int).Set(cv.Sequence),
 	})
 
-	lastProposal, _ := m.b.lastProposal()
+	lastProposal := m.b.chain.CurrentBlock()
 	cv = m.currentView()
 	rc := &bft.Subject{
 		View:     cv,
@@ -791,40 +759,42 @@ func (m *machine) sendRoundChange(round *big.Int) {
 	if err != nil {
 		return
 	}
-	m.broadcastMsg(&bft.Message{
+	m.broadcastMsg(&wireMessage{
 		Hash: rc.PrevHash,
 		Code: bft.MsgRoundChange,
 		Msg:  payload,
 	})
 }
 
-func (m *machine) broadcastMsg(msg *bft.Message) {
+func (m *machine) broadcastMsg(msg *wireMessage) {
 	msg.Address = m.b.address
 	msg.CommittedSeal = []byte{}
 	if msg.Code == bft.MsgCommit && m.preprepare != nil {
 		var err error
 		msg.CommittedSeal, err = m.b.sealer.MakeCommittedSeal(m.preprepare.Proposal.Header())
 		if err != nil {
+			logger.Error("Failed to sign committed seal", "msg", msg, "err", err)
 			return
 		}
 	}
 
-	data, err := msg.PayloadNoSig()
+	data, err := msg.PayloadNoSigForFork(m.b.isPermissionlessAt)
 	if err != nil {
+		logger.Error("Failed to encode message", "msg", msg, "err", err)
 		return
 	}
 	msg.Signature, err = m.b.sign(data)
 	if err != nil {
+		logger.Error("Failed to sign message", "msg", msg, "err", err)
 		return
 	}
 
-	payload, err := msg.Payload()
+	payload, err := msg.PayloadForFork(m.b.isPermissionlessAt)
 	if err != nil {
+		logger.Error("Failed to encode signed message", "msg", msg, "err", err)
 		return
 	}
-	if err := m.b.broadcast(msg.Hash, payload); err != nil {
-		logger.Error("Failed to broadcast message", "err", err)
-	}
+	go m.b.eventMux.Post(messageEvent{Hash: msg.Hash, Payload: payload})
 }
 
 func (m *machine) doCommit() {
@@ -888,6 +858,7 @@ func (m *machine) proposal() bft.Proposal {
 func (m *machine) acceptPreprepare(pp *bft.Preprepare) {
 	m.consensusTimestamp = time.Now()
 	m.preprepare = pp
+	m.postPrepreparedEvent(pp)
 }
 
 func (m *machine) setState(s uint64) {
@@ -927,7 +898,7 @@ func (m *machine) getPrepareOrCommitSize() int {
 
 func (m *machine) verifySubject(sub *bft.Subject) error {
 	expected := m.subject()
-	if expected == nil || !sub.Equal(expected) {
+	if expected == nil || !(sub.Digest == expected.Digest && sub.PrevHash == expected.PrevHash && sub.View.Cmp(expected.View) == 0) {
 		return errInconsistentSubject
 	}
 	return nil
@@ -980,7 +951,11 @@ func (m *machine) checkValidatorSignature(data, sig []byte) (common.Address, err
 	if m.qualified != nil && m.qualified.Contains(signer) {
 		return signer, nil
 	}
-	return common.Address{}, errUnauthorizedAddress
+	if m.b.nodetype == common.CONSENSUSNODE {
+		// It can also happen for a short time while this node is behind.
+		logger.Warn("Consensus message of an unauthorized signer", "signer", signer, "seq", m.sequence, "round", m.round)
+	}
+	return common.Address{}, istanbul.ErrUnauthorizedAddress
 }
 
 // ---------------------------------------------------------------------------
@@ -991,37 +966,36 @@ func (m *machine) getRoundCommitteeState(seq, r uint64) (
 	qualified *valset.AddressSet,
 	committeeSet *valset.AddressSet,
 	proposer common.Address,
-	committeeSize uint64,
 	requiredMsgCnt int,
 	fNum int,
 	err error,
 ) {
 	council, err := m.b.valsetModule.GetCouncil(seq)
 	if err != nil {
-		return qualified, committeeSet, proposer, committeeSize, requiredMsgCnt, fNum, err
+		return qualified, committeeSet, proposer, requiredMsgCnt, fNum, err
 	}
 	demoted, err := m.b.valsetModule.GetDemotedValidators(seq)
 	if err != nil {
-		return qualified, committeeSet, proposer, committeeSize, requiredMsgCnt, fNum, err
+		return qualified, committeeSet, proposer, requiredMsgCnt, fNum, err
 	}
 	qualified = valset.NewAddressSet(council).Subtract(valset.NewAddressSet(demoted))
 
 	committeeAddrs, err := m.b.valsetModule.GetCommittee(seq, r)
 	if err != nil {
-		return qualified, committeeSet, proposer, committeeSize, requiredMsgCnt, fNum, err
+		return qualified, committeeSet, proposer, requiredMsgCnt, fNum, err
 	}
 	proposer, err = m.b.valsetModule.GetProposer(seq, r)
 	if err != nil {
-		return qualified, committeeSet, proposer, committeeSize, requiredMsgCnt, fNum, err
+		return qualified, committeeSet, proposer, requiredMsgCnt, fNum, err
 	}
 
 	committeeSet = valset.NewAddressSet(committeeAddrs)
-	committeeSize = m.b.govModule.GetParamSet(seq).CommitteeSize
+	committeeSize := m.b.govModule.GetParamSet(seq).CommitteeSize
 
 	qLen := qualified.Len()
 	requiredMsgCnt = calcQuorumSize(qLen, committeeSize)
 	fNum = calcFaultTolerance(qLen, committeeSize)
-	return qualified, committeeSet, proposer, committeeSize, requiredMsgCnt, fNum, err
+	return qualified, committeeSet, proposer, requiredMsgCnt, fNum, err
 }
 
 func calcQuorumSize(qualifiedLen int, committeeSize uint64) int {
@@ -1054,30 +1028,12 @@ func (m *machine) newRoundChangeTimer() {
 	seq := new(big.Int).Set(m.sequence)
 	r := new(big.Int).Set(m.round)
 
-	// Capture current state for logging inside the timer callback.
-	preprepareNil := m.preprepare == nil
-	preparesSize := m.prepares.Size()
-	commitsSize := m.commits.Size()
-	proposer := m.proposer
-	state := m.state
-
-	loc := "startNewRound"
-	if round > 0 {
-		loc = "catchUpRound"
-	}
-
-	m.roundChangeTimer.Store(time.AfterFunc(timeout, func() {
-		if m.b.nodetype == common.CONSENSUSNODE {
-			logger.Warn("[RC] Timeout fired",
-				"setBy", loc, "seq", seq, "round", r, "proposer", proposer,
-				"preprepareNil", preprepareNil, "prepares", preparesSize,
-				"commits", commitsSize, "state", stateNames[state])
-		}
+	m.roundChangeTimer = time.AfterFunc(timeout, func() {
 		m.b.eventMux.Post(timeoutEvent{&bft.View{
 			Sequence: seq,
 			Round:    new(big.Int).Add(r, common.Big1),
 		}})
-	}))
+	})
 
 	logger.Debug("[RC] Timer set", "seq", seq, "round", round, "timeout", timeout)
 }
@@ -1091,8 +1047,8 @@ func (m *machine) stopFuturePreprepareTimer() {
 
 func (m *machine) stopTimer() {
 	m.stopFuturePreprepareTimer()
-	if t := m.roundChangeTimer.Load(); t != nil {
-		t.(*time.Timer).Stop()
+	if m.roundChangeTimer != nil {
+		m.roundChangeTimer.Stop()
 	}
 }
 
@@ -1106,13 +1062,10 @@ var msgPriority = map[uint64]int{
 	bft.MsgPrepare:    3,
 }
 
-func (m *machine) storeBacklog(msg *bft.Message, src common.Address) {
+func (m *machine) storeBacklog(msg *wireMessage, src common.Address) {
 	if src == m.b.address {
 		return
 	}
-	m.backlogsMu.Lock()
-	defer m.backlogsMu.Unlock()
-
 	backlog := m.backlogs[src]
 	if backlog == nil {
 		backlog = prque.New()
@@ -1133,9 +1086,6 @@ func (m *machine) storeBacklog(msg *bft.Message, src common.Address) {
 }
 
 func (m *machine) processBacklog() {
-	m.backlogsMu.Lock()
-	defer m.backlogsMu.Unlock()
-
 	for src, backlog := range m.backlogs {
 		if backlog == nil {
 			continue
@@ -1143,21 +1093,18 @@ func (m *machine) processBacklog() {
 		isFuture := false
 		for !(backlog.Empty() || isFuture) {
 			item, prio := backlog.Pop()
-			msg := item.(*bft.Message)
+			msg := item.(*wireMessage)
 			var view *bft.View
-			var prevHash common.Hash
 			switch msg.Code {
 			case bft.MsgPreprepare:
 				var pp *bft.Preprepare
 				if err := msg.Decode(&pp); err == nil {
 					view = pp.View
-					prevHash = pp.Proposal.ParentHash()
 				}
 			default:
 				var sub *bft.Subject
 				if err := msg.Decode(&sub); err == nil {
 					view = sub.View
-					prevHash = sub.PrevHash
 				}
 			}
 			if view == nil {
@@ -1171,7 +1118,7 @@ func (m *machine) processBacklog() {
 				}
 				continue
 			}
-			go m.b.eventMux.Post(backlogEvent{src: src, msg: msg, Hash: prevHash})
+			go m.b.eventMux.Post(backlogEvent{src: src, msg: msg})
 		}
 	}
 }
@@ -1205,9 +1152,7 @@ func toPriority(msgCode uint64, view *bft.View) int64 {
 // Round change set
 // ---------------------------------------------------------------------------
 
-func (m *machine) addRoundChange(round *big.Int, msg *bft.Message) (int, error) {
-	m.roundChangesMu.Lock()
-	defer m.roundChangesMu.Unlock()
+func (m *machine) addRoundChange(round *big.Int, msg *wireMessage) (int, error) {
 	r := round.Uint64()
 	if m.roundChangeSets[r] == nil {
 		m.roundChangeSets[r] = newMessageSet(m.qualified)
@@ -1218,22 +1163,8 @@ func (m *machine) addRoundChange(round *big.Int, msg *bft.Message) (int, error) 
 	return m.roundChangeSets[r].Size(), nil
 }
 
-// resetRoundChangeSets creates a fresh (empty) round change set, matching
-// Istanbul's behaviour in startNewRound.  This ensures stale entries from a
-// previous sequence (which may carry an outdated qualified-validator set)
-// are never reused.
-func (m *machine) resetRoundChangeSets() {
-	m.roundChangesMu.Lock()
-	defer m.roundChangesMu.Unlock()
-	m.roundChangeSets = make(map[uint64]*messageSet)
-}
-
-// clearRoundChangeSets removes entries for rounds strictly below the given
-// round.  Used in catchUpRound where we want to preserve higher-round entries
-// within the same sequence (same qualified set).
+// clearRoundChangeSets drops the ROUND CHANGEs of the rounds below round.
 func (m *machine) clearRoundChangeSets(round *big.Int) {
-	m.roundChangesMu.Lock()
-	defer m.roundChangesMu.Unlock()
 	for k, rms := range m.roundChangeSets {
 		if rms.Size() == 0 || k < round.Uint64() {
 			delete(m.roundChangeSets, k)
@@ -1242,8 +1173,6 @@ func (m *machine) clearRoundChangeSets(round *big.Int) {
 }
 
 func (m *machine) maxRoundChangeRound(minCount int) *big.Int {
-	m.roundChangesMu.Lock()
-	defer m.roundChangesMu.Unlock()
 	var maxRound *big.Int
 	for k, rms := range m.roundChangeSets {
 		if rms.Size() < minCount {
@@ -1262,32 +1191,27 @@ func (m *machine) maxRoundChangeRound(minCount int) *big.Int {
 // ---------------------------------------------------------------------------
 
 type messageSet struct {
-	mu       sync.Mutex
-	messages map[common.Address]*bft.Message
+	messages map[common.Address]*wireMessage
 	allowed  *valset.AddressSet
 }
 
 func newMessageSet(allowed *valset.AddressSet) *messageSet {
 	return &messageSet{
-		messages: make(map[common.Address]*bft.Message),
+		messages: make(map[common.Address]*wireMessage),
 		allowed:  allowed,
 	}
 }
 
-func (ms *messageSet) Add(msg *bft.Message) error {
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
-	if ms.allowed != nil && !ms.allowed.Contains(msg.Address) {
-		return errUnauthorizedAddress
+func (ms *messageSet) Add(msg *wireMessage) error {
+	if !ms.allowed.Contains(msg.Address) {
+		return istanbul.ErrUnauthorizedAddress
 	}
 	ms.messages[msg.Address] = msg
 	return nil
 }
 
-func (ms *messageSet) Values() []*bft.Message {
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
-	result := make([]*bft.Message, 0, len(ms.messages))
+func (ms *messageSet) Values() []*wireMessage {
+	result := make([]*wireMessage, 0, len(ms.messages))
 	for _, v := range ms.messages {
 		result = append(result, v)
 	}
@@ -1295,13 +1219,9 @@ func (ms *messageSet) Values() []*bft.Message {
 }
 
 func (ms *messageSet) Size() int {
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
 	return len(ms.messages)
 }
 
-func (ms *messageSet) Get(addr common.Address) *bft.Message {
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
+func (ms *messageSet) Get(addr common.Address) *wireMessage {
 	return ms.messages[addr]
 }

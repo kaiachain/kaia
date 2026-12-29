@@ -14,18 +14,17 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the Kaia library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package kaiabft implements a BFT consensus engine with speculative execution.
+// Package kaiabft implements a BFT consensus engine.
 //
-// KaiaBFT is wire-compatible with Istanbul BFT — they use the same message
-// format, same extra-data layout, and can reach consensus together in a mixed
-// network. The key enhancement is that non-proposer validators speculatively
-// execute the proposed block upon receiving a pre-prepare, populating a cache
-// that InsertChain can use to skip re-execution.
+// The engine is not ready for use: after the Permissionless fork it refuses every
+// round above zero, because it does not implement recovery with prepared
+// certificates.
 package kaiabft
 
 import (
 	"crypto/ecdsa"
 	"errors"
+	"fmt"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -38,10 +37,12 @@ import (
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/consensus"
 	"github.com/kaiachain/kaia/consensus/bft"
+	"github.com/kaiachain/kaia/consensus/istanbul"
 	"github.com/kaiachain/kaia/crypto"
 	"github.com/kaiachain/kaia/event"
 	"github.com/kaiachain/kaia/kaiax/gov"
 	"github.com/kaiachain/kaia/kaiax/valset"
+	"github.com/kaiachain/kaia/kaiax/vrank"
 	"github.com/kaiachain/kaia/log"
 	"github.com/kaiachain/kaia/networks/p2p"
 	"github.com/kaiachain/kaia/networks/rpc"
@@ -57,7 +58,9 @@ const (
 var (
 	logger = log.NewModuleLogger(log.ConsensusIstanbulBackend)
 
-	errStoppedEngine = errors.New("kaiabft: stopped engine")
+	// errStoppedEngine wraps the istanbul sentinel so the CN handler keeps
+	// peers whose consensus messages arrive while the engine is stopped.
+	errStoppedEngine = fmt.Errorf("kaiabft: %w", istanbul.ErrStoppedEngine)
 	errStartedEngine = errors.New("kaiabft: started engine")
 	errDecodeFailed  = errors.New("kaiabft: fail to decode message")
 	errNoChainReader = errors.New("kaiabft: chain is nil, --mine option might be missing")
@@ -84,11 +87,11 @@ func New(opts *Opts) consensus.Engine {
 		sealer:         opts.Sealer,
 		nodetype:       opts.NodeType,
 		eventMux:       new(event.TypeMux),
-		logger:         logger.NewWith(),
 		commitCh:       make(chan *types.Result, 1),
 		recentMessages: recentMessages,
 		knownMessages:  knownMessages,
 		chainInitCh:    make(chan struct{}),
+		metrics:        bft.NewCoreMetrics("consensus/istanbul/core"),
 	}
 	b.currentView.Store(&bft.View{Sequence: big.NewInt(0), Round: big.NewInt(0)})
 	return b
@@ -101,16 +104,17 @@ type backend struct {
 	address    common.Address
 	sealer     consensus.Sealer
 	nodetype   common.ConnType
-	logger     log.Logger
 
 	chain    consensus.ChainReader
 	executor consensus.Executor
 	eventMux *event.TypeMux
 
-	// Core state machine
+	// Core state machine. The metrics outlive it: a restart creates a new
+	// machine, and a name can be registered only once.
+	metrics     *bft.CoreMetrics
 	machine     *machine
-	coreStarted bool
-	coreMu      sync.RWMutex
+	coreStarted atomic.Bool
+	coreMu      sync.Mutex
 
 	// Seal synchronization
 	commitCh          chan *types.Result
@@ -127,6 +131,11 @@ type backend struct {
 	// Kaiax modules
 	valsetModule valset.ValsetModule
 	govModule    gov.GovModule
+	vrankModule  vrank.VRankModule
+
+	// VRank relay of accepted PRE-PREPAREs (see vrank.go).
+	prepreparedSub *event.TypeMuxSubscription
+	prepreparedWg  sync.WaitGroup
 
 	// Peer registration gating
 	chainInitCh   chan struct{}
@@ -142,10 +151,12 @@ func (b *backend) RegisterKaiaxModules(mGov gov.GovModule, mValset valset.Valset
 	b.govModule = mGov
 }
 
+func (b *backend) RegisterVRankModule(m vrank.VRankModule) { b.vrankModule = m }
+
 func (b *backend) Start(chain consensus.ChainReader, executor consensus.Executor) error {
 	b.coreMu.Lock()
 	defer b.coreMu.Unlock()
-	if b.coreStarted {
+	if b.coreStarted.Load() {
 		return errStartedEngine
 	}
 
@@ -159,25 +170,24 @@ func (b *backend) Start(chain consensus.ChainReader, executor consensus.Executor
 	b.commitCh = nil
 	b.sealMu.Unlock()
 
-	defer b.signalPeerRegistrable()
+	defer b.SignalPeerRegistrable()
 
 	b.chain = chain
 	b.executor = executor
 
+	b.startPrepreparedRelay()
 	b.machine = newMachine(b)
-	if err := b.machine.start(); err != nil {
-		return err
-	}
+	b.machine.start()
 
-	b.coreStarted = true
+	b.coreStarted.Store(true)
 	return nil
 }
 
 func (b *backend) Stop() error {
 	b.coreMu.Lock()
 	defer b.coreMu.Unlock()
-	b.signalPeerRegistrable()
-	if !b.coreStarted {
+	b.SignalPeerRegistrable()
+	if !b.coreStarted.Load() {
 		return errStoppedEngine
 	}
 	b.sealMu.Lock()
@@ -186,12 +196,13 @@ func (b *backend) Stop() error {
 		b.commitCh = nil
 	}
 	b.sealMu.Unlock()
+	b.stopPrepreparedRelay()
 	b.machine.stop()
-	b.coreStarted = false
+	b.coreStarted.Store(false)
 	return nil
 }
 
-func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux, onPrepared func(*consensus.ExecutionResult)) <-chan *consensus.ExecutionResult {
+func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux) <-chan *consensus.ExecutionResult {
 	resultCh := make(chan *consensus.ExecutionResult, 1)
 
 	go func() {
@@ -204,6 +215,12 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 
 		validators, err := b.valsetModule.GetQualifiedValidators(header.Number.Uint64())
 		if err != nil {
+			resultCh <- nil
+			return
+		}
+		// Only qualified validators produce a block. Others skip here instead
+		// of executing and then failing authorization at seal.
+		if !valset.NewAddressSet(validators).Contains(b.address) {
 			resultCh <- nil
 			return
 		}
@@ -234,9 +251,14 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 		result.FinalizeTime = time.Since(finalizeStart)
 		result.Block = block
 
-		if onPrepared != nil {
-			onPrepared(result)
-		}
+		// Log block preparation completion (all validators log this, before seal)
+		logger.Info("Prepared new block",
+			"number", result.Block.Number(),
+			"hash", result.Block.Hash(),
+			"txs", len(result.Txs),
+			"elapsed", common.PrettyDuration(result.ExecuteTime+result.FinalizeTime),
+			"executeTime", common.PrettyDuration(result.ExecuteTime),
+			"finalizeTime", common.PrettyDuration(result.FinalizeTime))
 
 		sealStart := time.Now()
 		sealedBlock, err := b.seal(block)
@@ -262,7 +284,7 @@ func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, sta
 }
 
 func (b *backend) APIs(chain consensus.ChainReader) []rpc.API {
-	return nil // KaiaBFT reuses Istanbul's RPC namespace; no additional APIs.
+	return nil
 }
 
 func (b *backend) PurgeCache() {}
@@ -276,20 +298,34 @@ func (b *backend) SubscribeNewSequence() *event.TypeMuxSubscription {
 // ---------------------------------------------------------------------------
 
 func (b *backend) HandleMsg(addr common.Address, msg p2p.Msg) (bool, error) {
-	b.coreMu.Lock()
-	defer b.coreMu.Unlock()
-
 	if msg.Code != consensus.ConsensusMsgCode {
 		return false, nil
 	}
 
-	if !b.coreStarted {
-		return true, errStoppedEngine
+	ev, shouldPost, err := b.prepareMessageEvent(addr, msg)
+	if err != nil || !shouldPost {
+		return true, err
+	}
+
+	// Post outside coreMu and synchronously: a slow consumer then slows this
+	// peer down and cannot block Start or Stop.
+	return true, b.eventMux.Post(ev)
+}
+
+// prepareMessageEvent validates an incoming consensus envelope and records its
+// duplicate-cache state under coreMu. HandleMsg posts the event after coreMu
+// is released.
+func (b *backend) prepareMessageEvent(addr common.Address, msg p2p.Msg) (messageEvent, bool, error) {
+	b.coreMu.Lock()
+	defer b.coreMu.Unlock()
+
+	if !b.coreStarted.Load() {
+		return messageEvent{}, false, errStoppedEngine
 	}
 
 	var cmsg bft.ConsensusMsg
 	if err := msg.Decode(&cmsg); err != nil {
-		return true, errDecodeFailed
+		return messageEvent{}, false, errDecodeFailed
 	}
 	data := cmsg.Payload
 	hash := bft.RLPHash(data)
@@ -307,22 +343,21 @@ func (b *backend) HandleMsg(addr common.Address, msg p2p.Msg) (bool, error) {
 
 	// Deduplicate.
 	if _, ok := b.knownMessages.Get(hash); ok {
-		return true, nil
+		return messageEvent{}, false, nil
 	}
 	b.knownMessages.Add(hash, true)
 
-	go b.eventMux.Post(messageEvent{
+	return messageEvent{
 		Payload: data,
 		Hash:    cmsg.PrevHash,
-	})
-
-	return true, nil
+	}, true, nil
 }
 
 func (b *backend) NewChainHead() error {
-	b.coreMu.RLock()
-	defer b.coreMu.RUnlock()
-	if !b.coreStarted {
+	// Do not take coreMu here. NewChainHead runs on the worker loop, and a
+	// coreMu holder can block waiting on that loop (Start posts a new-sequence
+	// event the worker consumes), so locking risks a deadlock.
+	if !b.coreStarted.Load() {
 		return errStoppedEngine
 	}
 	go b.eventMux.Post(chainHeadEvent{})
@@ -352,17 +387,35 @@ func (b *backend) ValidatePeerType(addr common.Address) error {
 	if b.valsetModule == nil {
 		return errNoModule
 	}
-	council, err := b.valsetModule.GetCouncil(b.chain.CurrentHeader().Number.Uint64() + 1)
+	// The CN peer list differs from the council after the Permissionless fork.
+	// A nil list disables the filter.
+	//
+	// The valset module needs the state, which ends at the block head, and the
+	// header data, which ends at the header head. Above the lower of the two the
+	// read can return a nil list.
+	num := min(b.chain.CurrentBlock().NumberU64(), b.chain.CurrentHeader().Number.Uint64()) + 1
+	cnPeers, err := b.valsetModule.GetCNPeers(num)
 	if err != nil {
-		return err
+		return errInvalidPeer
 	}
-	if valset.NewAddressSet(council).Contains(addr) {
+	if cnPeers == nil {
+		return nil
+	}
+	if valset.NewAddressSet(cnPeers).Contains(addr) {
 		return nil
 	}
 	return errInvalidPeer
 }
 
-func (b *backend) signalPeerRegistrable() {
+// SetChain sets the chain of a node that never calls Start. Peers become
+// registrable with SignalPeerRegistrable.
+func (b *backend) SetChain(chain consensus.ChainReader) {
+	b.chain = chain
+}
+
+// SignalPeerRegistrable unblocks ValidatePeerType so that peers can be
+// registered. Safe to call multiple times; only the first call has effect.
+func (b *backend) SignalPeerRegistrable() {
 	b.chainInitOnce.Do(func() { close(b.chainInitCh) })
 }
 
@@ -499,7 +552,7 @@ func (b *backend) commit(proposal bft.Proposal, seals [][]byte) error {
 	}
 	block = block.WithSeal(h)
 
-	b.logger.Info("Committed", "number", proposal.Number().Uint64(), "hash", proposalHash, "address", b.address)
+	logger.Info("Committed", "number", proposal.Number().Uint64(), "hash", proposalHash, "address", b.address)
 
 	b.sealMu.Lock()
 	if b.proposedBlockHash == proposalHash {
@@ -519,11 +572,6 @@ func (b *backend) commit(proposal bft.Proposal, seals [][]byte) error {
 	if b.broadcaster != nil {
 		b.broadcaster.Enqueue(fetcherID, block)
 	}
-	return nil
-}
-
-func (b *backend) broadcast(prevHash common.Hash, payload []byte) error {
-	go b.eventMux.Post(messageEvent{Hash: prevHash, Payload: payload})
 	return nil
 }
 
@@ -590,20 +638,6 @@ func (b *backend) sign(data []byte) ([]byte, error) {
 	return crypto.Sign(hashData, b.privateKey)
 }
 
-func (b *backend) lastProposal() (bft.Proposal, common.Address) {
-	block := b.chain.CurrentBlock()
-	var proposer common.Address
-	if block.Number().Cmp(common.Big0) > 0 {
-		var err error
-		proposer, err = b.sealer.Author(block.Header())
-		if err != nil {
-			b.logger.Error("Failed to get block proposer", "err", err)
-			return nil, common.Address{}
-		}
-	}
-	return block, proposer
-}
-
 func (b *backend) hasBadProposal(hash common.Hash) bool {
 	if b.chain == nil {
 		return false
@@ -633,11 +667,15 @@ type chainHeadEvent struct{}
 type newSequenceEvent struct{}
 
 type backlogEvent struct {
-	src  common.Address
-	msg  *bft.Message
-	Hash common.Hash
+	src common.Address
+	msg *wireMessage
 }
 
 type timeoutEvent struct {
 	nextView *bft.View
+}
+
+// isPermissionlessAt reports whether the permissionless fork is enabled at num.
+func (b *backend) isPermissionlessAt(num uint64) bool {
+	return b.chain.Config().IsPermissionlessForkEnabled(new(big.Int).SetUint64(num))
 }
