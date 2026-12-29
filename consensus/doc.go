@@ -21,7 +21,7 @@
 /*
 Package consensus defines interfaces for consensus engines and ChainReader.
 
-Kaia currently uses istanbul BFT engine on the mainnet.
+Kaia has two BFT engines, istanbul and kaiabft. kcn runs kaiabft by default.
 
 By implementing the Engine interface, new consensus engine can be added and used in Kaia.
 

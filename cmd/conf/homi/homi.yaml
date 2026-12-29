@@ -73,7 +73,7 @@ genesis:
     base-fee-denominator: 20
 
   consensus: 
-    # Istanbul consensus engine options (default engine)
+    # Istanbul genesis options, used by both consensus engines
     istanbul: 
       epoch: 604800
       policy: 0

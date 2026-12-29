@@ -383,21 +383,8 @@ type RegistryConfig struct {
 	Owner   common.Address            `json:"owner"`
 }
 
-// String implements the stringer interface, returning the consensus engine details.
-func (c *IstanbulConfig) String() string {
-	return "istanbul"
-}
-
 // String implements the fmt.Stringer interface.
 func (c *ChainConfig) String() string {
-	var engine interface{}
-	switch {
-	case c.Istanbul != nil:
-		engine = c.Istanbul
-	default:
-		engine = "unknown"
-	}
-
 	kip103 := fmt.Sprintf(" KIP103CompatibleBlock: %v KIP103ContractAddress %s", c.Kip103CompatibleBlock, c.Kip103ContractAddress.String())
 	kip160 := fmt.Sprintf(" KIP160CompatibleBlock: %v KIP160ContractAddress %s", c.Kip160CompatibleBlock, c.Kip160ContractAddress.String())
 	var subGroupSize string = ""
@@ -420,8 +407,7 @@ func (c *ChainConfig) String() string {
 		" PermissionlessCompatibleBlock: %v"+
 		"%s%s%s"+
 		" UnitPrice: %d"+
-		" DeriveShaImpl: %d"+
-		" Engine: %v}",
+		" DeriveShaImpl: %d}",
 		c.ChainID,
 		c.IstanbulCompatibleBlock,
 		c.LondonCompatibleBlock,
@@ -438,7 +424,6 @@ func (c *ChainConfig) String() string {
 		kip103, kip160, subGroupSize,
 		c.UnitPrice,
 		c.DeriveShaImpl,
-		engine,
 	)
 }
 

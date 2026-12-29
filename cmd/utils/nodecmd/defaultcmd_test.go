@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,7 +87,7 @@ func TestConsensusEngineTimeLimit(t *testing.T) {
 		engine string
 		limit  time.Duration
 	}{
-		{"default", nil, "istanbul", 250 * time.Millisecond},
+		{"default", nil, "kaiabft", 400 * time.Millisecond},
 		{"istanbul", []string{"--consensus.engine", "istanbul"}, "istanbul", 250 * time.Millisecond},
 		{"kaiabft", []string{"--consensus.engine", "kaiabft"}, "kaiabft", 400 * time.Millisecond},
 		{"override", []string{"--consensus.engine", "kaiabft", "--block-generation-time-limit", "300ms"}, "kaiabft", 300 * time.Millisecond},
@@ -101,6 +102,26 @@ func TestConsensusEngineTimeLimit(t *testing.T) {
 				t.Fatalf("engine %q, limit %v; want %q, %v", cfg.CN.ConsensusEngine, params.BlockGenerationTimeLimit, tc.engine, tc.limit)
 			}
 		})
+	}
+}
+
+// Only kcn has the option. The other nodes pass no engine and stay on istanbul.
+func TestConsensusEngineOption(t *testing.T) {
+	for name, tc := range map[string]struct {
+		flags []cli.Flag
+		want  bool
+	}{
+		"kcn":  {utils.KcnNodeFlags(), true},
+		"ken":  {utils.KenNodeFlags(), false},
+		"kscn": {utils.KscnNodeFlags(), false},
+		"ksen": {utils.KsenNodeFlags(), false},
+	} {
+		got := slices.ContainsFunc(tc.flags, func(f cli.Flag) bool {
+			return slices.Contains(f.Names(), utils.ConsensusEngineFlag.Name)
+		})
+		if got != tc.want {
+			t.Errorf("%s: option %v, want %v", name, got, tc.want)
+		}
 	}
 }
 

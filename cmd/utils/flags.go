@@ -322,7 +322,7 @@ var (
 	}
 	ConsensusEngineFlag = &cli.StringFlag{
 		Name:     "consensus.engine",
-		Usage:    `Consensus engine type: "kaiabft" (default) or "istanbul" (legacy)`,
+		Usage:    `Consensus engine type: "kaiabft" or "istanbul". Only applicable to kcn.`,
 		Value:    "kaiabft",
 		EnvVars:  []string{"KAIA_CONSENSUS_ENGINE"},
 		Category: "CONSENSUS",
@@ -2047,12 +2047,12 @@ var (
 	BlockGenerationTimeLimitFlag = &cli.DurationFlag{
 		Name: "block-generation-time-limit",
 		Usage: "(experimental option) Override the tx execution time limit during block generation. " +
-			"Default is 250ms (istanbul) or 400ms (kaiabft) and should not be changed in normal operation. " +
-			"Only applicable to CN.",
-		Value:    params.DefaultBlockGenerationTimeLimit,
-		Aliases:  []string{"experimental.block-generation-time-limit"},
-		EnvVars:  []string{"KLAYTN_BLOCK_GENERATION_TIME_LIMIT", "KAIA_BLOCK_GENERATION_TIME_LIMIT"},
-		Category: "KAIA",
+			"It should not be changed in normal operation. Only applicable to CN.",
+		Value:       params.DefaultBlockGenerationTimeLimit,
+		DefaultText: "400ms with kaiabft, 250ms with istanbul",
+		Aliases:     []string{"experimental.block-generation-time-limit"},
+		EnvVars:     []string{"KLAYTN_BLOCK_GENERATION_TIME_LIMIT", "KAIA_BLOCK_GENERATION_TIME_LIMIT"},
+		Category:    "KAIA",
 	}
 	BlockGenerationTxLimitFlag = &cli.IntFlag{
 		Name: "block-generation-tx-limit",

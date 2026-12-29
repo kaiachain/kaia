@@ -2,7 +2,7 @@
 
 This package is the public entry point for Kaia's BFT consensus stack.
 
-It does not implement the consensus runtime itself. Instead, it exposes stable constructor-style APIs over the current concrete implementation in [consensus/istanbul](../istanbul/README.md).
+It does not implement the consensus runtime itself. Instead, it exposes stable constructor-style APIs over the concrete implementations in [consensus/istanbul](../istanbul/README.md) and [consensus/kaiabft](../kaiabft).
 
 ## Overview
 
@@ -10,7 +10,7 @@ The rest of the codebase depends on the generic `consensus.Engine` and `consensu
 
 This package exists so callers can:
 
-- construct the live BFT engine without importing the concrete Istanbul backend directly
+- construct the live BFT engine without importing a concrete backend directly
 - construct a consensus-aware sealer for header parsing, header writing, and hashing
 
 In other words, `consensus/bft` is a facade package, not the place where the runtime protocol is implemented.
@@ -137,7 +137,7 @@ This sealer is responsible for:
 
 `NewEngine` returns the engine that `opts.EngineType` names. `NewSealer` is Istanbul-specific, and both engines use its header format.
 
-- `NewEngine` returns `consensus/kaiabft` for `KaiaBFT`, and `consensus/istanbul/backend` for `Istanbul` or an empty value. It panics for any other value. `kcn --consensus.engine` selects the engine.
+- `NewEngine` returns `consensus/kaiabft` for `KaiaBFT`, and `consensus/istanbul/backend` for `Istanbul` or an empty value. It panics for any other value. `kcn` passes the value of `--consensus.engine`, which is `kaiabft` by default. Other nodes pass an empty value.
 - `NewSealer` is backed by `istanbul.NewSealerImpl`
 
 This arrangement keeps the concrete implementation behind a narrow public surface. If Kaia later changes the concrete BFT engine or introduces fork-dependent selection logic, the rest of the codebase does not need to change its import surface.
@@ -189,4 +189,4 @@ This package does not:
 - define its own persistent schema
 - manage its own long-lived runtime beyond constructing the concrete engine
 
-For runtime details, see [consensus/istanbul](../istanbul/README.md).
+For runtime details, see [consensus/istanbul](../istanbul/README.md) and [consensus/kaiabft](../kaiabft).

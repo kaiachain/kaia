@@ -51,7 +51,10 @@ experimental:
   opcode-computation-cost-limit: 100000000
   # will be added again after bugfix
   # block-generation-interval: 1
-  # block-generation-time-limit: 250ms
+  # block-generation-time-limit: 400ms # 250ms with istanbul
+
+# consensus:
+  # engine: kaiabft # or istanbul, only for kcn
 
 account-update:
   unlock: ""
