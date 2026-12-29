@@ -2056,9 +2056,9 @@ var (
 	}
 	BlockGenerationTxLimitFlag = &cli.IntFlag{
 		Name: "block-generation-tx-limit",
-		Usage: "(experimental option) Cap the number of top-priced transactions inspected during block generation. " +
-			"Preserves price priority within the bounded set. Zero disables the cap. Only applicable to CN.",
-		Value:    params.DefaultBlockGenerationTxLimit,
+		Usage: "(experimental option) Maximum number of transactions selected for a block, highest price first. " +
+			"The swap transaction of a gasless pair can exceed it. Zero means no limit. Only applicable to CN.",
+		Value:    params.BlockGenerationTxLimit,
 		Aliases:  []string{"experimental.block-generation-tx-limit"},
 		EnvVars:  []string{"KLAYTN_BLOCK_GENERATION_TX_LIMIT", "KAIA_BLOCK_GENERATION_TX_LIMIT"},
 		Category: "KAIA",

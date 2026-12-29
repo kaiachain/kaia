@@ -51,6 +51,7 @@ experimental:
   opcode-computation-cost-limit: 100000000
   block-generation-interval: 1
   block-generation-time-limit: 250ms
+  block-generation-tx-limit: 1000
 
 account-update:
   unlock: ""

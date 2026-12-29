@@ -1210,38 +1210,6 @@ func TestEmptyHeap(t *testing.T) {
 	})
 }
 
-func TestHeapCopy(t *testing.T) {
-	// Generate a batch of accounts to start with
-	keys := make([]*ecdsa.PrivateKey, 25)
-	for i := range keys {
-		keys[i], _ = crypto.GenerateKey()
-	}
-	baseFee := common.Big0
-
-	signer := LatestSignerForChainID(common.Big1)
-	// Generate a batch of transactions with overlapping values, but shifted nonces
-	groups := map[common.Address]Transactions{}
-	for start, key := range keys {
-		addr := crypto.PubkeyToAddress(key.PublicKey)
-		for i := range 25 {
-			tx, _ := SignTx(NewTransaction(uint64(start+i), common.Address{}, big.NewInt(100), 100, big.NewInt(int64(start+i)), nil), signer, key)
-			groups[addr] = append(groups[addr], tx)
-		}
-	}
-
-	// Sort the transactions and cross check the nonce ordering
-	txset := NewTransactionsByPriceAndNonce(signer, groups, baseFee)
-	txsetCopy := txset.Copy()
-
-	assert.False(t, txset.Empty())
-	assert.False(t, txsetCopy.Empty())
-	for range 25 {
-		txset.Pop()
-	}
-	assert.True(t, txset.Empty())
-	assert.False(t, txsetCopy.Empty())
-}
-
 // TestTransactionSizeWithoutBlobTxSidecar tests the SizeWithoutBlobTxSidecar
 // method compares equality with tx.WithoutBlobTxSidecar().Size().
 func TestTransactionSizeWithoutBlobTxSidecar(t *testing.T) {

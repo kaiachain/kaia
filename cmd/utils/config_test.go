@@ -235,6 +235,7 @@ func TestLoadYaml(t *testing.T) {
 		"kairos":                                    true,
 		"block-generation-interval":                 true,
 		"block-generation-time-limit":               true,
+		"block-generation-tx-limit":                 true,
 		"txresend.interval":                         true,
 		"txresend.max-count":                        true,
 		"txresend.use-legacy":                       true,

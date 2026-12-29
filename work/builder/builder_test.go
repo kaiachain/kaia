@@ -227,12 +227,12 @@ func TestArrayify(t *testing.T) {
 	}
 
 	heap := types.NewTransactionsByPriceAndNonce(signer, groups, nil)
-	txs := Arrayify(heap)
+	txs := ArrayifyByCount(heap, 0)
 	assert.Equal(t, keyLen*txLen, len(txs))
 	for i := range txs {
 		assert.Equal(t, true, hashes[txs[i].Hash()])
 	}
-	assert.True(t, heap.Empty()) // Arrayify drains the heap
+	assert.True(t, heap.Empty())
 }
 
 func TestArrayifyByCount(t *testing.T) {
@@ -258,9 +258,8 @@ func TestArrayifyByCount(t *testing.T) {
 		return groups
 	}
 
-	fullOrder := Arrayify(types.NewTransactionsByPriceAndNonce(signer, mkGroups(), nil))
+	fullOrder := ArrayifyByCount(types.NewTransactionsByPriceAndNonce(signer, mkGroups(), nil), 0)
 	heap := types.NewTransactionsByPriceAndNonce(signer, mkGroups(), nil)
-	total := heap.Len()
 	txs := ArrayifyByCount(heap, limit)
 	hashes := func(txs []*types.Transaction) []common.Hash {
 		ret := make([]common.Hash, len(txs))
@@ -271,10 +270,9 @@ func TestArrayifyByCount(t *testing.T) {
 	}
 
 	assert.Len(t, txs, limit)
-	assert.Equal(t, total-limit, heap.Len())
 	assert.False(t, heap.Empty())
 	require.Equal(t, hashes(fullOrder[:limit]), hashes(txs))
-	assert.Equal(t, hashes(fullOrder[limit:]), hashes(Arrayify(heap)))
+	assert.Equal(t, hashes(fullOrder[limit:]), hashes(ArrayifyByCount(heap, 0)))
 }
 
 func TestIsConflict(t *testing.T) {

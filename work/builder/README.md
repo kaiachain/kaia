@@ -26,6 +26,7 @@ See [bundle.go](./bundle.go).
 ## Getters
 
 - `IncorporateBundleTx(txs []*types.Transaction, bundles []*builder.Bundle) ([]*builder.TxOrGen, error)`: Incorporate bundles to transaction list to have a new reordered list of TxOrGen.
-- `Arrayify(heap *types.TransactionsByPriceAndNonce) []*types.Transaction`: Flatten transaction heap.
+- `ArrayifyByCount(txs *types.TransactionsByPriceAndNonce, count int) []*types.Transaction`: Take at most `count` transactions from the heap, or all of them if `count` is not positive.
+- `SelectTxs(txs *types.TransactionsByPriceAndNonce, limit int, modules []TxBundlingModule, signer types.Signer) []*types.Transaction`: `ArrayifyByCount`, plus the swap transaction of each selected approve transaction.
 - `IsConflict(prevBundles []*builder.Bundle, newBundles []*builder.Bundle) bool`: Check if `newBundles` have any conflict with `prevBundles`.
 - `ExtractBundlesAndIncorporate(arrayTxs []*types.Transaction, txBundlingModules []kaiax.TxBundlingModule) ([]*builder.TxOrGen, []*builder.Bundle)`: Extracts bundles from given modules and incorporates non-conflicting bundles.

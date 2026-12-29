@@ -115,22 +115,59 @@ func incorporate(txs []*TxOrGen, bundle *Bundle) ([]*TxOrGen, error) {
 	return ret, nil
 }
 
-// Arrayify drains the heap in price-sorted order into a flat slice.
-// The heap is consumed and will be empty after this call.
-func Arrayify(txs *types.TransactionsByPriceAndNonce) []*types.Transaction {
-	return ArrayifyByCount(txs, txs.Len())
-}
-
 // ArrayifyByCount drains at most count transactions from the heap in price-sorted order.
 // When count is non-positive, the heap is fully drained.
 func ArrayifyByCount(txs *types.TransactionsByPriceAndNonce, count int) []*types.Transaction {
-	if count <= 0 || count > txs.Len() {
-		count = txs.Len()
-	}
-	ret := make([]*types.Transaction, 0, count)
-	for !txs.Empty() && len(ret) < count {
+	var ret []*types.Transaction
+	for !txs.Empty() && (count <= 0 || len(ret) < count) {
 		ret = append(ret, txs.Peek())
 		txs.Shift()
+	}
+	return ret
+}
+
+// gaslessPairs is implemented by the module that bundles a gasless approve
+// transaction with the swap transaction that follows it.
+type gaslessPairs interface {
+	IsApproveTx(tx *types.Transaction) bool
+	IsSwapTx(tx *types.Transaction) bool
+}
+
+// SelectTxs takes at most limit transactions from the heap in price-sorted order,
+// or all of them if limit is not positive. A selected approve transaction also gets
+// its swap transaction, past the limit if necessary: the sender of a gasless pair
+// cannot pay for the approve transaction alone. The heap is consumed.
+func SelectTxs(txs *types.TransactionsByPriceAndNonce, limit int, modules []TxBundlingModule, signer types.Signer) []*types.Transaction {
+	ret := ArrayifyByCount(txs, limit)
+	if txs.Empty() {
+		return ret
+	}
+	for _, module := range modules {
+		pairs, ok := module.(gaslessPairs)
+		if !ok {
+			continue
+		}
+		// The senders whose last selected transaction is an approve transaction.
+		open := make(map[common.Address]struct{})
+		for _, tx := range ret {
+			if pairs.IsApproveTx(tx) {
+				from, _ := types.Sender(signer, tx)
+				open[from] = struct{}{}
+			} else if len(open) > 0 {
+				from, _ := types.Sender(signer, tx)
+				delete(open, from)
+			}
+		}
+		// The swap transaction is the next one of the same sender, so one look at
+		// each sender is enough.
+		for ; len(open) > 0 && !txs.Empty(); txs.Pop() {
+			tx := txs.Peek()
+			from, _ := types.Sender(signer, tx)
+			if _, ok := open[from]; ok && pairs.IsSwapTx(tx) {
+				ret = append(ret, tx)
+			}
+			delete(open, from)
+		}
 	}
 	return ret
 }

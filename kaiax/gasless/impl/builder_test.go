@@ -17,6 +17,7 @@
 package impl
 
 import (
+	"crypto/ecdsa"
 	"math/big"
 	"testing"
 
@@ -236,5 +237,88 @@ func TestExtractTxBundles(t *testing.T) {
 				require.Equal(t, ehash, hashes[j])
 			}
 		}
+	}
+}
+
+// A limit on the selected transactions must not leave an approve transaction
+// without its swap transaction.
+func TestSelectTxsKeepsGaslessPairs(t *testing.T) {
+	backend := backends.NewSimulatedBackendWithDatabase(database.NewMemoryDBManager(), testAllocStorage(), testChainConfig)
+	defer backend.Close()
+	g := NewGaslessModule()
+	nodeKey, _ := crypto.GenerateKey()
+	require.NoError(t, g.Init(&InitOpts{
+		ChainConfig:   testChainConfig,
+		GaslessConfig: testGaslessConfig,
+		NodeKey:       nodeKey,
+		Chain:         backend.BlockChain(),
+		NodeType:      common.ENDPOINTNODE,
+	}))
+
+	const pairs, others = 3, 4
+	other := func(key *ecdsa.PrivateKey, nonce uint64) *types.Transaction {
+		return makeTx(t, key, nonce, common.HexToAddress("0xAAAA"), big.NewInt(0), 1000000, big.NewInt(1), nil)
+	}
+	approve := func(key *ecdsa.PrivateKey) *types.Transaction {
+		return makeApproveTx(t, key, 0, ApproveArgs{Spender: common.HexToAddress("0x1234"), Amount: abi.MaxUint256})
+	}
+	swap := func(key *ecdsa.PrivateKey) *types.Transaction {
+		return makeSwapTx(t, key, 1, SwapArgs{Token: common.HexToAddress("0xabcd"), AmountIn: big.NewInt(10), MinAmountOut: big.NewInt(100), AmountRepay: big.NewInt(2021000), Deadline: big.NewInt(300)})
+	}
+	// pending has the given second transaction after each approve transaction.
+	pending := func(second func(*ecdsa.PrivateKey) *types.Transaction) map[common.Address]types.Transactions {
+		txs := make(map[common.Address]types.Transactions)
+		add := func(list ...*types.Transaction) {
+			from, err := types.Sender(g.signer, list[0])
+			require.NoError(t, err)
+			txs[from] = list
+		}
+		for range pairs {
+			key, _ := crypto.GenerateKey()
+			add(approve(key), second(key))
+		}
+		for range others {
+			key, _ := crypto.GenerateKey()
+			add(other(key, 0))
+		}
+		return txs
+	}
+
+	modules := []builder.TxBundlingModule{g}
+	total := 2*pairs + others
+	for limit := range total + 2 {
+		heap := types.NewTransactionsByPriceAndNonce(g.signer, pending(swap), nil)
+		txs := builder.SelectTxs(heap, limit, modules, g.signer)
+		if limit == 0 {
+			require.Len(t, txs, total)
+		}
+		require.GreaterOrEqual(t, len(txs), min(limit, total))
+
+		approves := 0
+		for _, tx := range txs {
+			if g.IsApproveTx(tx) {
+				approves++
+			}
+		}
+		require.Len(t, g.ExtractTxBundles(txs, nil), approves, "limit %d", limit)
+		if limit > 0 && limit < len(txs) {
+			for _, tx := range txs[limit:] {
+				require.True(t, g.IsSwapTx(tx), "limit %d", limit)
+			}
+		}
+	}
+
+	// A swap transaction whose approve transaction is not the last selected one of
+	// its sender does not lift the limit either.
+	key, _ := crypto.GenerateKey()
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	heap := types.NewTransactionsByPriceAndNonce(g.signer, map[common.Address]types.Transactions{from: {approve(key), other(key, 1), swap(key)}}, nil)
+	require.Len(t, builder.SelectTxs(heap, 2, modules, g.signer), 2)
+
+	// Nor does an approve transaction without its swap transaction.
+	for limit := 1; limit <= total; limit++ {
+		txs := pending(func(key *ecdsa.PrivateKey) *types.Transaction { return other(key, 1) })
+		heap := types.NewTransactionsByPriceAndNonce(g.signer, txs, nil)
+		require.Len(t, builder.SelectTxs(heap, limit, modules, g.signer), limit)
 	}
 }
