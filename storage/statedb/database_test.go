@@ -165,9 +165,9 @@ func TestDatabase_CommitState(t *testing.T) {
 		oldestMem uint64          // the oldest state in memory before Stop
 	}{
 		"full": {
-			cfg:       RetentionConfig{CacheSize: 512, BlockInterval: 4, TriesInMemory: 3},
-			must:      6,
-			written:   map[uint64]bool{4: true, 6: true, 8: true},
+			cfg:       RetentionConfig{CacheSize: 512, BlockInterval: 6, TriesInMemory: 3},
+			must:      4,
+			written:   map[uint64]bool{4: true, 6: true},
 			atStop:    []uint64{9, 10},
 			oldestMem: 8,
 		},

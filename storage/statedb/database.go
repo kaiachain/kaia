@@ -1247,7 +1247,7 @@ func (db *Database) Stop(number uint64, roots ...common.Hash) {
 		if common.EmptyHash(root) {
 			continue
 		}
-		logger.Info("Writing cached state to disk", "block", number, "root", root)
+		logger.Info("Writing cached state to disk", "head", number, "root", root)
 		if err := db.Commit(root, true, number); err != nil {
 			logger.Error("Failed to commit recent state trie", "err", err)
 		}
