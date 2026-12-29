@@ -1259,13 +1259,12 @@ func (s *StateDB) GetContractStorageRoot(contractAddr common.Address) (common.Ex
 // Potential EIPs:
 // - Reset transient storage(1153)
 func (s *StateDB) Prepare(rules params.Rules, sender, feepayer, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
-	// The initial population below bypasses the journal: the list is rebuilt
-	// wholesale here on every transaction and is never read between a cross-
-	// Prepare revert and the next Prepare, so the entries need no undo.
 	if rules.IsKore {
-		// Clear out any leftover from previous executions
+		// Clear out any leftover from previous executions. One journal entry
+		// covers the addresses that are added directly to the new list.
 		al := newAccessList()
 		s.accessList = al
+		s.journal.append(accessListPrepareChange{})
 
 		al.AddAddress(sender)
 		if !common.EmptyAddress(feepayer) {
@@ -1280,14 +1279,14 @@ func (s *StateDB) Prepare(rules params.Rules, sender, feepayer, coinbase common.
 		}
 	}
 	if rules.IsShanghai {
-		s.accessList.AddAddress(coinbase)
+		s.AddAddressToAccessList(coinbase)
 	}
 	if rules.IsCancun {
 		// Optional accessList is the accessList mentioned through tx args.
 		for _, el := range list {
-			s.accessList.AddAddress(el.Address)
+			s.AddAddressToAccessList(el.Address)
 			for _, key := range el.StorageKeys {
-				s.accessList.AddSlot(el.Address, key)
+				s.AddSlotToAccessList(el.Address, key)
 			}
 		}
 	}
