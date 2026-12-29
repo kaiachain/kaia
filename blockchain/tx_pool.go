@@ -171,6 +171,10 @@ type TxPoolConfig struct {
 	EnableSpamThrottlerAtRuntime bool // Enable txpool spam throttler at runtime
 
 	BlobStorageConfig *BlobStorageConfig // Blob storage configuration
+
+	// PreCommitReset resets the pool to a block while the block is being written.
+	// Only a node that builds blocks gains from it, so the node sets it.
+	PreCommitReset bool `toml:"-"`
 }
 
 // DefaultTxPoolConfig contains the default configurations for the transaction
@@ -242,9 +246,13 @@ type TxPool struct {
 	signer            types.Signer
 	mu                sync.RWMutex
 
-	currentBlockNumber uint64                    // Current block number
-	currentState       *state.StateDB            // Current state in the blockchain head
-	pendingNonce       map[common.Address]uint64 // Pending nonce tracking virtual nonces
+	head               *types.Header  // Block of the last reset that the chain has (see finishReset)
+	currentBlockNumber uint64         // Current block number
+	currentState       *state.StateDB // State of the block of the last reset, early or not
+	// preCommitHead is the block of the last early reset, until its head event
+	// arrives. If its write failed, the chain may not have it. Protected by mu.
+	preCommitHead *types.Block
+	pendingNonce  map[common.Address]uint64 // Pending nonce tracking virtual nonces
 
 	locals  *accountSet // Set of local transaction to exempt from eviction rules
 	journal *txJournal  // Journal of local transaction to back up to disk
@@ -309,7 +317,9 @@ func NewTxPool(config TxPoolConfig, chainconfig *params.ChainConfig, chain block
 	}
 	pool.locals = newAccountSet(pool.signer)
 	pool.priced = newTxPricedList(pool.all)
-	pool.reset(nil, chain.CurrentBlock().Header(), nil)
+	// The event loop starts from this block. The chain head can move before it runs.
+	head := chain.CurrentBlock()
+	pool.reset(nil, head.Header(), nil)
 
 	// If local transactions and journaling is enabled, load from disk
 	if !config.NoLocals && config.Journal != "" {
@@ -324,7 +334,9 @@ func NewTxPool(config TxPoolConfig, chainconfig *params.ChainConfig, chain block
 	}
 	// Subscribe events from blockchain
 	pool.chainHeadSub = pool.chain.SubscribeChainHeadEvent(pool.chainHeadCh)
-	pool.chainPreCommitSub = pool.chain.SubscribeChainPreCommitEvent(pool.chainPreCommitCh)
+	if config.PreCommitReset {
+		pool.chainPreCommitSub = pool.chain.SubscribeChainPreCommitEvent(pool.chainPreCommitCh)
+	}
 
 	// Initialize blob storage
 	if config.BlobStorageConfig != nil {
@@ -333,7 +345,7 @@ func NewTxPool(config TxPoolConfig, chainconfig *params.ChainConfig, chain block
 
 	// Start the event loop and return
 	pool.wg.Add(3)
-	go pool.loop()
+	go pool.loop(head)
 	go pool.handleTxMsg()
 	go pool.handleTxFeed()
 
@@ -348,8 +360,8 @@ func NewTxPool(config TxPoolConfig, chainconfig *params.ChainConfig, chain block
 
 // loop is the transaction pool's main event loop, waiting for and reacting to
 // outside blockchain events as well as for various reporting and transaction
-// eviction events.
-func (pool *TxPool) loop() {
+// eviction events. head is the block of the first reset.
+func (pool *TxPool) loop(head *types.Block) {
 	defer pool.wg.Done()
 
 	// Start the stats reporting and transaction eviction tickers
@@ -364,35 +376,38 @@ func (pool *TxPool) loop() {
 	journal := time.NewTicker(pool.config.JournalInterval)
 	defer journal.Stop()
 
-	// Track the previous head headers for transaction reorgs
-	head := pool.chain.CurrentBlock()
+	// head is the previous head for transaction reorgs. After a reset that gave
+	// up, or a lockedReset, the pool state can belong to another block.
 
 	// Keep waiting for and reacting to the various events
 	for {
 		select {
-		// Handle ChainPreCommitEvent: reset early to the upcoming head. Only
-		// direct children of the pool head qualify; anything else (reorg,
-		// sync backlog) is left to the ChainHeadEvent path below.
+		// Reset early to a block that is being written. Only a child of head
+		// qualifies, and only after the head event of the last early reset;
+		// ChainHeadEvent handles the rest. If the write fails, the pool stays on the
+		// block until the next head event. If the chain has another block instead,
+		// that event offers the transactions of the unwritten block again, but
+		// others that were not valid after the unwritten block are lost.
 		case ev := <-pool.chainPreCommitCh:
 			if ev.Block == nil || ev.State == nil || ev.Block.ParentHash() != head.Hash() {
 				continue
 			}
 			pool.mu.Lock()
-			pool.reset(head.Header(), ev.Block.Header(), ev.State)
-			// Advance head only if the reset took effect, so a failed reset
-			// is retried via the ChainHeadEvent path instead of deduped away.
-			if pool.currentBlockNumber == ev.Block.NumberU64() {
-				head = ev.Block
+			// pool.mu is held across the check and the reset, so a transaction
+			// that needs the head event cannot enter between them.
+			if pool.preCommitHead != nil || hasBlobTx(ev.Block) || pool.holdsTxForHeadEvent() {
+				pool.mu.Unlock()
+				continue
 			}
+			pool.reset(head.Header(), ev.Block.Header(), ev.State)
+			head = ev.Block
+			pool.preCommitHead = ev.Block
 			pool.mu.Unlock()
 
 		// Handle ChainHeadEvent
 		case ev := <-pool.chainHeadCh:
 			if ev.Block != nil {
 				pool.saveAndPruneBlobStorage(ev.Block)
-				if ev.Block.Hash() == head.Hash() {
-					continue // already reset via ChainPreCommitEvent
-				}
 				pool.mu.Lock()
 				currBlock := pool.chain.CurrentBlock()
 				if ev.Block.Root() != currBlock.Root() {
@@ -402,14 +417,26 @@ func (pool *TxPool) loop() {
 						"currNum", currBlock.NumberU64(), "currHash", currBlock.Hash().String())
 					continue
 				}
-				pool.reset(head.Header(), ev.Block.Header(), nil)
-				head = ev.Block
+				// After an early reset to this block only the rest is left. Any other
+				// event resets the pool, also for the block the loop is on: the last
+				// reset may have given up.
+				if pre := pool.preCommitHead; pre != nil && pre.Hash() == ev.Block.Hash() && !pool.holdsTxForHeadEvent() {
+					pool.preCommitHead = nil
+					pool.dropByModules(ev.Block.Header())
+					pool.finishReset(ev.Block.Header())
+					head = ev.Block
+					pool.mu.Unlock()
+					continue
+				}
+				// Keep the old head if the state cannot be read, so that a later event
+				// for this block still applies.
+				if pool.reset(head.Header(), ev.Block.Header(), nil) {
+					head = ev.Block
+				}
 				pool.mu.Unlock()
 			}
 		// Be unsubscribed due to system stopped
 		case <-pool.chainHeadSub.Err():
-			return
-		case <-pool.chainPreCommitSub.Err():
 			return
 
 		// Handle stats reporting ticks
@@ -462,8 +489,33 @@ func (pool *TxPool) loop() {
 	}
 }
 
-// lockedReset is a wrapper around reset to allow calling it in a thread safe
-// manner. This method is only ever used in the tester!
+// hasBlobTx reports whether the block contains a blob transaction.
+func hasBlobTx(block *types.Block) bool {
+	for _, tx := range block.Transactions() {
+		if tx.Type() == types.TxTypeEthereumBlob {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsTxForHeadEvent reports whether the pool holds a transaction that can only
+// be handled once the chain has the new head. The head event stores the sidecar
+// of a blob transaction by looking it up in this pool, so no reset may evict the
+// transaction before. A module checks its transactions against the chain.
+// The caller must hold pool.mu.
+func (pool *TxPool) holdsTxForHeadEvent() bool {
+	found := false
+	pool.all.Range(func(_ common.Hash, tx *types.Transaction) bool {
+		found = tx.Type() == types.TxTypeEthereumBlob ||
+			slices.ContainsFunc(pool.modules, func(m kaiax.TxPoolModule) bool { return m.IsModuleTx(tx) })
+		return !found
+	})
+	return found
+}
+
+// lockedReset is reset with pool.mu held. The chain calls it on nodes that follow
+// the database of another node (BlockSubscriptionLoop, CurrentBlockUpdateLoop).
 func (pool *TxPool) lockedReset(oldHead, newHead *types.Header) {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
@@ -473,21 +525,26 @@ func (pool *TxPool) lockedReset(oldHead, newHead *types.Header) {
 
 // reset retrieves the current state of the blockchain and ensures the content
 // of the transaction pool is valid with regard to the chain state. A non-nil
-// newState is used as the head state instead of StateAt (pre-commit path).
-func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateDB) {
-	pool.txMu.Lock()
-	var drops []common.Hash
-	for _, module := range pool.modules {
-		drops = append(drops, module.PreReset(oldHead, newHead)...)
-	}
-	pool.txMu.Unlock()
-
-	for _, txHash := range drops {
-		pool.removeTx(txHash, false)
+// newState is the state of a block that is being written; finishReset is then
+// left to its head event. reset returns false if the state of newHead cannot be
+// read, and the event loop keeps its old head. It returns true also if it gave up
+// on the old branch.
+func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateDB) bool {
+	if newState == nil {
+		pool.dropByModules(newHead)
 	}
 
 	// If we're reorging an old state, reinject all dropped transactions
 	var reinject types.Transactions
+
+	// The chain does not have the block of the last early reset. Offer its
+	// transactions again, and continue from its parent.
+	if pre := pool.preCommitHead; pre != nil && pool.chain.GetBlock(pre.Hash(), pre.NumberU64()) == nil {
+		reinject = slices.Clone(pre.Transactions())
+		if oldHead != nil && oldHead.Hash() == pre.Hash() {
+			oldHead = pool.head
+		}
+	}
 
 	if oldHead != nil && oldHead.Hash() != newHead.ParentHash {
 		// If the reorg is too deep, avoid doing it (will happen during fast sync)
@@ -496,6 +553,11 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 
 		if depth := uint64(math.Abs(float64(oldNum) - float64(newNum))); depth > 64 {
 			logger.Debug("Skipping deep transaction reorg", "depth", depth)
+			// The chain may not include the block of the last early reset, even if it
+			// has the body. Offer its transactions again; included ones are refused.
+			if pre := pool.preCommitHead; pre != nil && pre.Hash() == oldHead.Hash() {
+				reinject = append(reinject, pre.Transactions()...)
+			}
 		} else {
 			// Reorg seems shallow enough to pull in all transactions into memory
 			var discarded, included types.Transactions
@@ -512,7 +574,7 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 				if newNum >= oldNum {
 					logger.Error("Transaction pool reset with missing oldhead",
 						"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
-					return
+					return true
 				} else {
 					// When setHead is performed, then oldHead becomes bigger than newHead, since newHead becomes rewinded blockNumber.
 					// If that is the case, we don't have the lost transactions anymore, and
@@ -525,29 +587,29 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						logger.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return true
 					}
 				}
 				for add.NumberU64() > rem.NumberU64() {
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						logger.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return true
 					}
 				}
 				for rem.Hash() != add.Hash() {
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						logger.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return true
 					}
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						logger.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return true
 					}
 				}
-				reinject = types.TxDifference(discarded, included)
+				reinject = append(reinject, types.TxDifference(discarded, included)...)
 			}
 		}
 	}
@@ -562,12 +624,13 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 		stateDB, err = pool.chain.StateAt(newHead.Root)
 		if err != nil {
 			logger.Error("Failed to reset txpool state", "err", err)
-			return
+			return false
 		}
 	}
 	pool.currentState = stateDB
 	pool.pendingNonce = make(map[common.Address]uint64)
 	pool.currentBlockNumber = newHead.Number.Uint64()
+	pool.preCommitHead = nil
 
 	// Inject any transactions discarded due to reorgs
 	logger.Debug("Reinjecting stale transactions", "count", len(reinject))
@@ -597,6 +660,33 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header, newState *state.StateD
 	// Check the queue and move transactions over to the pending if possible
 	// or remove those that have become invalid
 	pool.promoteExecutables(nil)
+
+	if newState == nil {
+		pool.finishReset(newHead)
+	}
+	return true
+}
+
+// dropByModules removes the transactions that the modules give up at newHead.
+func (pool *TxPool) dropByModules(newHead *types.Header) {
+	pool.txMu.Lock()
+	var drops []common.Hash
+	for _, module := range pool.modules {
+		drops = append(drops, module.PreReset(pool.head, newHead)...)
+	}
+	pool.txMu.Unlock()
+
+	for _, txHash := range drops {
+		pool.removeTx(txHash, false)
+	}
+}
+
+// finishReset is the part of a reset that needs the chain to have newHead: the
+// parameters of the next block are read from the state of newHead, and the
+// modules follow the chain.
+func (pool *TxPool) finishReset(newHead *types.Header) {
+	oldHead := pool.head
+	pool.head = newHead
 
 	// Update all fork indicator by next pending block number.
 	pool.rules = pool.chainconfig.Rules(new(big.Int).Add(newHead.Number, big.NewInt(1)))
@@ -643,7 +733,9 @@ func (pool *TxPool) Stop() {
 
 	// Unsubscribe subscriptions registered from blockchain
 	pool.chainHeadSub.Unsubscribe()
-	pool.chainPreCommitSub.Unsubscribe()
+	if pool.chainPreCommitSub != nil {
+		pool.chainPreCommitSub.Unsubscribe()
+	}
 	pool.wg.Wait()
 
 	if pool.journal != nil {
@@ -694,12 +786,13 @@ func (pool *TxPool) SetGasPrice(price *big.Int) {
 	}
 }
 
-// CurrentBlockNumber returns the head block number the pool last reset to.
-func (pool *TxPool) CurrentBlockNumber() uint64 {
+// Head returns the header of the last block of the chain that the pool was reset
+// to. A block that is still being written does not count.
+func (pool *TxPool) Head() *types.Header {
 	pool.mu.RLock()
 	defer pool.mu.RUnlock()
 
-	return pool.currentBlockNumber
+	return pool.head
 }
 
 // Stats retrieves the current pool stats, namely the number of pending and the

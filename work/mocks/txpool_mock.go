@@ -82,20 +82,6 @@ func (mr *MockTxPoolMockRecorder) Content() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Content", reflect.TypeOf((*MockTxPool)(nil).Content))
 }
 
-// CurrentBlockNumber mocks base method.
-func (m *MockTxPool) CurrentBlockNumber() uint64 {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CurrentBlockNumber")
-	ret0, _ := ret[0].(uint64)
-	return ret0
-}
-
-// CurrentBlockNumber indicates an expected call of CurrentBlockNumber.
-func (mr *MockTxPoolMockRecorder) CurrentBlockNumber() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CurrentBlockNumber", reflect.TypeOf((*MockTxPool)(nil).CurrentBlockNumber))
-}
-
 // GasPrice mocks base method.
 func (m *MockTxPool) GasPrice() *big.Int {
 	m.ctrl.T.Helper()
@@ -178,6 +164,20 @@ func (m *MockTxPool) HandleTxMsg(arg0 types.Transactions) {
 func (mr *MockTxPoolMockRecorder) HandleTxMsg(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HandleTxMsg", reflect.TypeOf((*MockTxPool)(nil).HandleTxMsg), arg0)
+}
+
+// Head mocks base method.
+func (m *MockTxPool) Head() *types.Header {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Head")
+	ret0, _ := ret[0].(*types.Header)
+	return ret0
+}
+
+// Head indicates an expected call of Head.
+func (mr *MockTxPoolMockRecorder) Head() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Head", reflect.TypeOf((*MockTxPool)(nil).Head))
 }
 
 // Pending mocks base method.

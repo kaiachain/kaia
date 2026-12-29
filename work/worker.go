@@ -402,14 +402,16 @@ func (self *worker) waitForIdealBlockTime(parent *types.Block) bool {
 // block, so that the pending transactions exclude those of the parent. It gives
 // up after maxPoolResetWait.
 func (self *worker) waitPoolReset(parent *types.Block) {
-	start := time.Now()
-	for self.backend.TxPool().CurrentBlockNumber() < parent.NumberU64() {
-		if time.Since(start) > maxPoolResetWait {
-			logger.Warn("TxPool reset wait timed out, pending snapshot may be stale",
-				"parent", parent.NumberU64(), "poolHead", self.backend.TxPool().CurrentBlockNumber())
+	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		// The pool has no head if it could not read the state of its first block.
+		head := self.backend.TxPool().Head()
+		if head != nil && (head.Hash() == parent.Hash() || head.Number.Cmp(parent.Number()) > 0) {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		if time.Since(start) > maxPoolResetWait {
+			logger.Warn("TxPool reset wait timed out, pending snapshot may be stale", "parent", parent.NumberU64())
+			return
+		}
 	}
 }
 

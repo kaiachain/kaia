@@ -2840,3 +2840,69 @@ func TestBlobTx(t *testing.T) {
 		t.Fatalf("total cost not properly charged: total cost %v != expected total cost %v", actualTotalCost, expectedTotalCost)
 	}
 }
+
+// A block is announced while it is written, with a copy of the state after it.
+// Only a single block that extends the head is announced.
+func TestChainPreCommitEvent(t *testing.T) {
+	sealer := faker.NewFaker()
+	db, bc, err := newCanonical(sealer, 0, true)
+	require.NoError(t, err)
+	defer bc.Stop()
+	blocks, _ := GenerateChain(params.TestChainConfig, bc.CurrentBlock(), sealer, db, 5, func(i int, b *BlockGen) {
+		b.SetRewardbase(common.Address{byte(i + 1)})
+	})
+	insert := func(blocks ...*types.Block) {
+		_, err := bc.InsertChain(blocks)
+		require.NoError(t, err)
+	}
+
+	insert(blocks[0])
+	require.False(t, bc.hasPreCommitSub.Load())
+
+	events := make(chan ChainPreCommitEvent, len(blocks))
+	defer bc.SubscribeChainPreCommitEvent(events).Unsubscribe()
+	insert(blocks[1:3]...)
+	insert(blocks[3])
+	insert(blocks[4])
+	statedb, err := bc.State()
+	require.NoError(t, err)
+	bc.announceChainPreCommit(blocks[2], statedb) // no child of the head
+	seen := map[uint64]bool{}
+	for range 2 {
+		select {
+		case ev := <-events:
+			seen[ev.Block.NumberU64()] = true
+			require.Equal(t, ev.Block.Root(), ev.State.IntermediateRoot(true))
+		case <-time.After(3 * time.Second):
+			t.Fatal("the block was not announced")
+		}
+	}
+	require.Equal(t, map[uint64]bool{4: true, 5: true}, seen)
+	require.Never(t, func() bool { return len(events) > 0 }, 50*time.Millisecond, 10*time.Millisecond)
+}
+
+// With FlatTrie no block is announced.
+func TestChainPreCommitEventFlatTrie(t *testing.T) {
+	db := database.NewDBManager(&database.DBConfig{DBType: database.LevelDB, Dir: t.TempDir(), NumStateTrieShards: 1, UseFlatTrie: true})
+	defer db.Close()
+	require.NotNil(t, db.GetDomainsManager())
+	for _, tc := range []struct {
+		db   database.DBManager
+		want int
+	}{{database.NewMemoryDBManager(), 1}, {db, 0}} {
+		statedb, err := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+		require.NoError(t, err)
+		head := types.NewBlockWithHeader(&types.Header{Number: common.Big0})
+		bc := &BlockChain{db: tc.db}
+		bc.currentBlock.Store(head)
+		events := make(chan ChainPreCommitEvent, 1)
+		bc.SubscribeChainPreCommitEvent(events)
+		bc.announceChainPreCommit(types.NewBlockWithHeader(&types.Header{Number: common.Big1, ParentHash: head.Hash()}), statedb)
+		if tc.want > 0 {
+			require.Eventually(t, func() bool { return len(events) == tc.want }, 5*time.Second, time.Millisecond)
+			require.NotSame(t, statedb, (<-events).State)
+		} else {
+			require.Never(t, func() bool { return len(events) > 0 }, 50*time.Millisecond, 10*time.Millisecond)
+		}
+	}
+}

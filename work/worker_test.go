@@ -61,6 +61,7 @@ func newTestWorker(t *testing.T, ctrl *gomock.Controller, engine consensus.Engin
 	// commitNewWork stops at Pending.
 	takenCh := make(chan struct{}, 1)
 	txPool := mocks.NewMockTxPool(ctrl)
+	txPool.EXPECT().Head().Return(&types.Header{Number: common.Big1}).AnyTimes()
 	txPool.EXPECT().Pending().DoAndReturn(func() (map[common.Address]types.Transactions, error) {
 		takenCh <- struct{}{}
 		if gate != nil {
@@ -386,7 +387,9 @@ func TestCommitNewWorkQualifiedOnly(t *testing.T) {
 			chain.EXPECT().Validator().Return(&fakeValidator{valset: mValset}).AnyTimes()
 			txPool := mocks.NewMockTxPool(ctrl)
 			if tc.prepareHeader {
-				txPool.EXPECT().Pending().Return(nil, nil)
+				// The pool is past the parent, so the wait ends at once.
+				wait := txPool.EXPECT().Head().Return(&types.Header{Number: common.Big1})
+				txPool.EXPECT().Pending().Return(nil, nil).After(wait)
 				chain.EXPECT().PrepareHeader(gomock.Any()).Return(errors.New("stop"))
 			}
 
@@ -423,6 +426,7 @@ func TestCommitNewWorkDuringBuild(t *testing.T) {
 	chain.EXPECT().StateAt(gomock.Any()).Return(statedb, nil).AnyTimes()
 	chain.EXPECT().Processor().Return(fakeProcessor{}).AnyTimes()
 	txPool := mocks.NewMockTxPool(ctrl)
+	txPool.EXPECT().Head().Return(parent.Header()).AnyTimes()
 	txPool.EXPECT().Pending().Return(nil, nil).AnyTimes()
 
 	first, second := make(chan *consensus.ExecutionResult), make(chan *consensus.ExecutionResult)
@@ -442,4 +446,44 @@ func TestCommitNewWorkDuringBuild(t *testing.T) {
 	w.commitNewWork()
 	require.NotSame(t, work, w.pendingWork)
 	require.NotEqual(t, start, w.pendingWorkStart)
+}
+
+// The worker waits for the parent block, not for any block of its height.
+func TestWaitPoolReset(t *testing.T) {
+	header := func(number, extra byte) *types.Header {
+		return &types.Header{Number: big.NewInt(int64(number)), Extra: []byte{extra}}
+	}
+	parent := types.NewBlockWithHeader(header(5, 0))
+	for _, tc := range []struct {
+		name  string
+		heads []*types.Header // the last one stays
+		calls int
+	}{
+		{"on the parent", []*types.Header{header(5, 0)}, 1},
+		{"past the parent", []*types.Header{header(6, 1)}, 1},
+		{"behind, then on the parent", []*types.Header{header(4, 0), header(4, 0), header(5, 0)}, 3},
+		{"on a sibling, then on the parent", []*types.Header{header(5, 1), header(5, 0)}, 2},
+		{"no head yet, then on the parent", []*types.Header{nil, header(5, 0)}, 2},
+		{"never", []*types.Header{header(4, 0)}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				calls := 0
+				txPool := mocks.NewMockTxPool(ctrl)
+				txPool.EXPECT().Head().DoAndReturn(func() *types.Header {
+					calls++
+					return tc.heads[min(calls, len(tc.heads))-1]
+				}).AnyTimes()
+
+				start := time.Now()
+				(&worker{backend: &testBackend{txPool: txPool}}).waitPoolReset(parent)
+				if tc.calls > 0 {
+					require.Equal(t, tc.calls, calls)
+				} else {
+					require.InDelta(t, maxPoolResetWait, time.Since(start), float64(5*time.Millisecond))
+				}
+			})
+		})
+	}
 }

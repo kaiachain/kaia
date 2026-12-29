@@ -67,8 +67,8 @@ type TxPool interface {
 	// NewTxsEvent and send events to the given channel.
 	SubscribeNewTxsEvent(chan<- blockchain.NewTxsEvent) event.Subscription
 
-	// CurrentBlockNumber returns the head block number the pool last reset to.
-	CurrentBlockNumber() uint64
+	// Head returns the header of the last block of the chain that the pool was reset to.
+	Head() *types.Header
 
 	GetPendingNonce(addr common.Address) uint64
 	AddLocal(tx *types.Transaction) error

@@ -36,6 +36,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,6 +79,7 @@ func (m *dummyGovModule) GetParamSet(blockNum uint64) gov.ParamSet {
 func init() {
 	testTxPoolConfig = DefaultTxPoolConfig
 	testTxPoolConfig.Journal = ""
+	testTxPoolConfig.PreCommitReset = true
 
 	fork.SetHardForkBlockNumberConfig(params.TestChainConfig.Copy())
 	InitDeriveSha(params.TestChainConfig.Copy())
@@ -88,8 +90,26 @@ type testBlockChain struct {
 	gasLimit           uint64
 	chainHeadFeed      *event.Feed
 	chainPreCommitFeed event.Feed
+	head               atomic.Pointer[types.Block]
 	txMap              map[common.Hash]*types.Transaction
 
+	// blocks, when set, is what GetBlock knows; a block missing from it is a
+	// block the chain did not store. A sync.Map, because the pool loop reads
+	// it while a test adds blocks.
+	blocks *sync.Map
+
+	// onSubscribeHead, when set, runs when the pool subscribes to head events:
+	// after NewTxPool has reset the pool, before its event loop starts.
+	onSubscribeHead func()
+	// stateReads counts StateAt calls, one per reset that reads the head state.
+	stateReads atomic.Int64
+
+	// stateByRoot, when set, holds the states of blocks by state root; StateAt
+	// returns a copy. Any other root gets statedb.
+	stateByRoot *sync.Map
+
+	failedStateRoot  common.Hash
+	stateReadFailed  chan struct{}
 	txLookupBlockNum uint64
 	txLookupIndex    uint64
 }
@@ -99,14 +119,33 @@ func (pool *TxPool) SetBaseFee(baseFee *big.Int) {
 }
 
 func (bc *testBlockChain) CurrentBlock() *types.Block {
+	if head := bc.head.Load(); head != nil {
+		return head
+	}
 	return types.NewBlock(&types.Header{Number: big.NewInt(0)}, nil, nil)
 }
 
 func (bc *testBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if bc.blocks != nil {
+		if block, ok := bc.blocks.Load(hash); ok {
+			return block.(*types.Block)
+		}
+		return nil
+	}
 	return bc.CurrentBlock()
 }
 
-func (bc *testBlockChain) StateAt(common.Hash) (*state.StateDB, error) {
+func (bc *testBlockChain) StateAt(root common.Hash) (*state.StateDB, error) {
+	bc.stateReads.Add(1)
+	if bc.stateReadFailed != nil && root == bc.failedStateRoot {
+		bc.stateReadFailed <- struct{}{}
+		return nil, errors.New("state unavailable")
+	}
+	if bc.stateByRoot != nil {
+		if statedb, ok := bc.stateByRoot.Load(root); ok {
+			return statedb.(*state.StateDB).Copy(), nil
+		}
+	}
 	return bc.statedb, nil
 }
 
@@ -129,6 +168,9 @@ func (bc *testBlockChain) addTransaction(tx *types.Transaction) {
 }
 
 func (bc *testBlockChain) SubscribeChainHeadEvent(ch chan<- ChainHeadEvent) event.Subscription {
+	if bc.onSubscribeHead != nil {
+		bc.onSubscribeHead()
+	}
 	return bc.chainHeadFeed.Subscribe(ch)
 }
 
@@ -4982,14 +5024,859 @@ func TestChainPreCommitReset(t *testing.T) {
 	block := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash()}, nil, nil)
 	bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: minedState})
 
+	waitPoolHead(t, pool, 1)
+	if pending, queued := pool.Stats(); pending != 0 || queued != 0 {
+		t.Fatalf("pool not drained after the early reset: pending=%d queued=%d", pending, queued)
+	}
+}
+
+// poolHeight returns the number of the block whose state the pool is on.
+func poolHeight(pool *TxPool) uint64 {
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+	return pool.currentBlockNumber
+}
+
+// waitPoolHead waits until the pool has reset to the given block number.
+func waitPoolHead(t *testing.T, pool *TxPool, number uint64) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for pool.CurrentBlockNumber() != 1 {
+	for poolHeight(pool) != number {
 		if time.Now().After(deadline) {
-			t.Fatalf("pool did not reset on ChainPreCommitEvent (head=%d)", pool.CurrentBlockNumber())
+			t.Fatalf("pool head is %d, want %d", poolHeight(pool), number)
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if pending, queued := pool.Stats(); pending != 0 || queued != 0 {
-		t.Fatalf("pool not drained after pre-commit reset: pending=%d queued=%d", pending, queued)
+}
+
+// TestLoopStartsAtPoolHead: the chain head moves after NewTxPool has reset the pool
+// and before the event loop runs. The loop must start at the block of the pool, or it
+// ignores the early reset to the next one.
+func TestLoopStartsAtPoolHead(t *testing.T) {
+	t.Parallel()
+
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+	bc := &testBlockChain{statedb: statedb, gasLimit: 10000000, chainHeadFeed: new(event.Feed)}
+	genesis := bc.CurrentBlock()
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: genesis.Hash()}, nil, nil)
+	bc.onSubscribeHead = func() { bc.head.Store(block) }
+
+	pool := NewTxPool(testTxPoolConfig, params.TestChainConfig, bc, &dummyGovModule{chainConfig: params.TestChainConfig})
+	defer pool.Stop()
+	if got := poolHeight(pool); got != 0 {
+		t.Fatalf("pool head is %d after NewTxPool, want 0", got)
 	}
+
+	bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: statedb.Copy()})
+	waitPoolHead(t, pool, 1)
+}
+
+// waitHeadEventsHandled returns when the event loop has handled every head
+// event sent so far. The loop takes head events in order and ignores one
+// without a block, so once that one has left the channel the loop has finished
+// with every event before it.
+func waitHeadEventsHandled(t *testing.T, pool *TxPool) {
+	t.Helper()
+	pool.chain.(*testBlockChain).chainHeadFeed.Send(ChainHeadEvent{})
+	waitEventsTaken(t, func() int { return len(pool.chainHeadCh) })
+}
+
+// waitPreCommitEventsHandled is waitHeadEventsHandled for pre-commit events.
+func waitPreCommitEventsHandled(t *testing.T, pool *TxPool) {
+	t.Helper()
+	pool.chain.(*testBlockChain).chainPreCommitFeed.Send(ChainPreCommitEvent{})
+	waitEventsTaken(t, func() int { return len(pool.chainPreCommitCh) })
+}
+
+func waitEventsTaken(t *testing.T, queued func() int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for queued() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the event loop left %d events in its channel", queued())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// rewindUnderPool moves the pool to block 1, removes that block from the chain
+// (a rewind) and stores blocks 1' and 2' with one head event for the tip (a
+// batch import). The reset of that event cannot walk from block 1: it gives up
+// without reading the head state and leaves the pool on height 1.
+func rewindUnderPool(t *testing.T, pool *TxPool) (bc *testBlockChain, tip *types.Block) {
+	t.Helper()
+	bc = pool.chain.(*testBlockChain)
+	parent := bc.CurrentBlock()
+	bc.blocks = new(sync.Map)
+	bc.blocks.Store(parent.Hash(), parent)
+	old := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash()}, nil, nil)
+	bc.blocks.Store(old.Hash(), old)
+	bc.head.Store(old)
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: old})
+	waitPoolHead(t, pool, 1)
+
+	bc.blocks.Delete(old.Hash())
+	sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash(), Extra: []byte{7}}, nil, nil)
+	tip = types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: sibling.Hash()}, nil, nil)
+	bc.blocks.Store(sibling.Hash(), sibling)
+	bc.blocks.Store(tip.Hash(), tip)
+	bc.head.Store(tip)
+	reads := bc.stateReads.Load()
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: tip})
+	waitHeadEventsHandled(t, pool)
+	if got := poolHeight(pool); got != 1 {
+		t.Fatalf("pool head is %d after the tip's head event, want 1: the reset is expected to give up", got)
+	}
+	if got := bc.stateReads.Load(); got != reads {
+		t.Fatalf("the reset that gave up read the head state %d times, want 0", got-reads)
+	}
+	return bc, tip
+}
+
+// TestRepeatedHeadEventAfterUnwalkableReset: a reset that cannot walk from the
+// old head gives up and leaves the pool as it is, and the loop moves on to the
+// new head. A second head event for that same block is then not a duplicate:
+// it resets the pool, and this time the walk starts from a block the chain has.
+func TestRepeatedHeadEventAfterUnwalkableReset(t *testing.T) {
+	t.Parallel()
+
+	pool, _ := setupTxPool()
+	defer pool.Stop()
+	bc, tip := rewindUnderPool(t, pool)
+
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: tip})
+	waitPoolHead(t, pool, 2)
+}
+
+// TestChainPreCommitResetAfterFailedHeadReset covers the order in which the
+// ChainHeadEvent of a block is handled before its ChainPreCommitEvent, and the
+// state of the block cannot be read at that moment. The failed reset must not
+// count as done: the pre-commit event that arrives afterwards still has to apply.
+func TestChainPreCommitResetAfterFailedHeadReset(t *testing.T) {
+	t.Parallel()
+
+	pool, key := setupTxPool()
+	defer pool.Stop()
+
+	from, _ := deriveSender(transaction(0, 100000, key))
+	if err := pool.AddRemote(transaction(0, 100000, key)); err != nil {
+		t.Fatalf("add tx: %v", err)
+	}
+
+	bc := pool.chain.(*testBlockChain)
+	minedState := bc.statedb.Copy()
+	minedState.SetNonce(from, 1)
+	parent := bc.CurrentBlock()
+
+	bc.failedStateRoot = common.HexToHash("0x123")
+	bc.stateReadFailed = make(chan struct{}, 1)
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: parent.Hash(), Root: bc.failedStateRoot}, nil, nil)
+	bc.head.Store(block)
+
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: block})
+	select {
+	case <-bc.stateReadFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pool did not attempt the head reset")
+	}
+	if got := poolHeight(pool); got != 0 {
+		t.Fatalf("pool head is %d after a failed reset, want 0", got)
+	}
+
+	bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: minedState})
+	waitPoolHead(t, pool, 1)
+	if pending, queued := pool.Stats(); pending != 0 || queued != 0 {
+		t.Fatalf("pool not drained by the early reset: pending=%d queued=%d", pending, queued)
+	}
+}
+
+// TestResetGivesUpWhenOldBranchCannotBeWalked: when the pool cannot walk from
+// its old head to the new one, reset gives up and leaves the pool as it is.
+// The pool keeps the old state, height and content until a later head event
+// that it can walk from. This also decides whether a blob transaction the
+// pool holds survives such an event (see the sidecar tests).
+func TestResetGivesUpWhenOldBranchCannotBeWalked(t *testing.T) {
+	pool, key := setupTxPool()
+	defer pool.Stop()
+	if err := pool.AddRemote(transaction(0, 100000, key)); err != nil {
+		t.Fatalf("add tx: %v", err)
+	}
+	bc, tip := rewindUnderPool(t, pool)
+
+	// The next head event starts from the tip, which the chain has.
+	next := types.NewBlock(&types.Header{Number: big.NewInt(3), ParentHash: tip.Hash()}, nil, nil)
+	bc.blocks.Store(next.Hash(), next)
+	bc.head.Store(next)
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: next})
+	waitPoolHead(t, pool, 3)
+	if pending, _ := pool.Stats(); pending != 1 {
+		t.Fatalf("pending = %d, want 1", pending)
+	}
+}
+
+// preCommitFixture is a pool with one pending transaction, and a block that
+// includes it together with the state after it. The chain of the fixture
+// stores only the blocks a test adds, like a chain whose block write failed.
+type preCommitFixture struct {
+	pool   *TxPool
+	bc     *testBlockChain
+	tx     *types.Transaction
+	parent *types.Block
+	block  *types.Block   // child of parent that includes tx; not stored
+	mined  *state.StateDB // state after block
+}
+
+func newPreCommitFixture(t *testing.T) *preCommitFixture {
+	t.Helper()
+	pool, key := setupTxPool()
+	t.Cleanup(pool.Stop)
+
+	f := &preCommitFixture{pool: pool, bc: pool.chain.(*testBlockChain), tx: transaction(0, 100000, key)}
+	sender, err := deriveSender(f.tx)
+	require.NoError(t, err)
+	if err := pool.AddRemote(f.tx); err != nil {
+		t.Fatalf("add tx: %v", err)
+	}
+	f.parent = f.bc.CurrentBlock()
+	f.bc.blocks = new(sync.Map)
+	f.bc.blocks.Store(f.parent.Hash(), f.parent)
+	f.block = types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash()}, []*types.Transaction{f.tx}, nil)
+	f.mined = f.bc.statedb.Copy()
+	f.mined.SetNonce(sender, 1)
+	return f
+}
+
+// announce sends the pre-commit event of the fixture block and waits until
+// the pool has reset to it, which removes the transaction from the pool.
+func (f *preCommitFixture) announce(t *testing.T) {
+	t.Helper()
+	f.bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: f.block, State: f.mined.Copy()})
+	waitPoolHead(t, f.pool, 1)
+	if pending, queued := f.pool.Stats(); pending != 0 || queued != 0 {
+		t.Fatalf("pool not drained by the early reset: pending=%d queued=%d", pending, queued)
+	}
+}
+
+// waitTxInPool waits until the transaction of the fixture is in the pool.
+func (f *preCommitFixture) waitTxInPool(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for f.pool.Get(f.tx.Hash()) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the transaction of the unwritten block did not return to the pool")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// keptBlock returns the block the pool keeps from its last early reset.
+func (f *preCommitFixture) keptBlock() *types.Block {
+	f.pool.mu.RLock()
+	defer f.pool.mu.RUnlock()
+	return f.pool.preCommitHead
+}
+
+// TestChainPreCommitUnwrittenBlock: the pool has reset early to a block, and
+// that block is then not written. Nothing tells the pool. The next
+// head event is for another block; the pool must move onto it and offer the
+// transactions of the unwritten block again, unless the new chain has them.
+func TestChainPreCommitUnwrittenBlock(t *testing.T) {
+	t.Run("a sibling becomes the head", func(t *testing.T) {
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+		require.NotNil(t, f.keptBlock())
+
+		sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Extra: []byte{1}}, nil, nil)
+		f.bc.blocks.Store(sibling.Hash(), sibling)
+		f.bc.head.Store(sibling)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: sibling})
+		f.waitTxInPool(t)
+		require.Equal(t, uint64(1), poolHeight(f.pool))
+		require.Nil(t, f.keptBlock(), "the kept block is dropped when the pool leaves it")
+	})
+	t.Run("a sibling with the same transaction becomes the head", func(t *testing.T) {
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+
+		f.bc.stateByRoot = new(sync.Map)
+		root := common.HexToHash("0x51b")
+		f.bc.stateByRoot.Store(root, f.mined)
+		sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Root: root, Extra: []byte{1}}, []*types.Transaction{f.tx}, nil)
+		f.bc.blocks.Store(sibling.Hash(), sibling)
+		f.bc.head.Store(sibling)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: sibling})
+
+		// The pre-commit event of a child of the sibling applies only once the pool
+		// is on the sibling.
+		child := types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: sibling.Hash()}, nil, nil)
+		deadline := time.Now().Add(5 * time.Second)
+		for poolHeight(f.pool) != 2 {
+			if time.Now().After(deadline) {
+				t.Fatal("the pool did not reset to the child of the sibling")
+			}
+			f.bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: child, State: f.mined.Copy()})
+			time.Sleep(time.Millisecond)
+		}
+		require.Nil(t, f.pool.Get(f.tx.Hash()), "the transaction is in the new chain and must not return")
+	})
+	t.Run("the head event of a descendant of a sibling comes first", func(t *testing.T) {
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+
+		sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Extra: []byte{1}}, nil, nil)
+		child := types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: sibling.Hash()}, nil, nil)
+		f.bc.blocks.Store(sibling.Hash(), sibling)
+		f.bc.blocks.Store(child.Hash(), child)
+		f.bc.head.Store(child)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: child})
+		waitPoolHead(t, f.pool, 2)
+		f.waitTxInPool(t)
+	})
+	t.Run("the chain is rewound before the head event arrives", func(t *testing.T) {
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.block = types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Root: common.HexToHash("0xa")}, []*types.Transaction{f.tx}, nil)
+		f.announce(t)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: f.block})
+		waitHeadEventsHandled(t, f.pool)
+		require.NotNil(t, f.keptBlock(), "the chain does not have the block any more")
+		require.Equal(t, f.parent.Hash(), f.pool.Head().Hash())
+
+		sibling := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: f.parent.Hash(), Extra: []byte{1}}, nil, nil)
+		f.bc.blocks.Store(sibling.Hash(), sibling)
+		f.bc.head.Store(sibling)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: sibling})
+		f.waitTxInPool(t)
+		require.Equal(t, sibling.Hash(), f.pool.Head().Hash())
+	})
+	t.Run("the old branch cannot be walked", func(t *testing.T) {
+		// Rewind, then a batch import: the parent of the unwritten block is
+		// gone as well. The pool keeps its content until a head event that it
+		// can walk from.
+		t.Parallel()
+		f := newPreCommitFixture(t)
+		f.announce(t)
+
+		f.bc.blocks.Delete(f.parent.Hash())
+		tip := types.NewBlock(&types.Header{Number: big.NewInt(3), ParentHash: common.HexToHash("0xdead")}, nil, nil)
+		f.bc.blocks.Store(tip.Hash(), tip)
+		f.bc.head.Store(tip)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: tip})
+		waitHeadEventsHandled(t, f.pool)
+		require.Equal(t, uint64(1), poolHeight(f.pool))
+
+		next := types.NewBlock(&types.Header{Number: big.NewInt(4), ParentHash: tip.Hash()}, nil, nil)
+		f.bc.blocks.Store(next.Hash(), next)
+		f.bc.head.Store(next)
+		f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: next})
+		waitPoolHead(t, f.pool, 4)
+		require.Nil(t, f.keptBlock())
+		require.NotNil(t, f.pool.Get(f.tx.Hash()))
+	})
+	// A failed write can leave the body of the block in the database.
+	for _, stored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the next head is too far away to walk to, body stored=%v", stored), func(t *testing.T) {
+			t.Parallel()
+			f := newPreCommitFixture(t)
+			f.announce(t)
+			if stored {
+				f.bc.blocks.Store(f.block.Hash(), f.block)
+			}
+
+			tip := types.NewBlock(&types.Header{Number: big.NewInt(100), ParentHash: common.HexToHash("0xdead")}, nil, nil)
+			f.bc.blocks.Store(tip.Hash(), tip)
+			f.bc.head.Store(tip)
+			f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: tip})
+			waitPoolHead(t, f.pool, 100)
+			require.NotNil(t, f.pool.Get(f.tx.Hash()))
+		})
+	}
+}
+
+// TestChainPreCommitConfirmed: the head event of the block of the early reset does
+// not reset the pool again, and the pool stops keeping the block.
+func TestChainPreCommitConfirmed(t *testing.T) {
+	t.Parallel()
+	f := newPreCommitFixture(t)
+	f.announce(t)
+	require.NotNil(t, f.keptBlock())
+	reads := f.bc.stateReads.Load()
+
+	f.bc.blocks.Store(f.block.Hash(), f.block)
+	f.bc.head.Store(f.block)
+	f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: f.block})
+	deadline := time.Now().Add(5 * time.Second)
+	for f.keptBlock() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the pool still keeps the block after its head event")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	require.Equal(t, reads, f.bc.stateReads.Load())
+	require.Equal(t, uint64(1), poolHeight(f.pool))
+	require.Equal(t, f.block.Hash(), f.pool.Head().Hash())
+	require.Nil(t, f.pool.Get(f.tx.Hash()))
+}
+
+// blobGuardFixture is a pool with blob storage and one funded sender. Blocks
+// carry blob transactions without sidecars, as blocks received from the
+// network do. Each block has its own state root and state, which the chain of
+// the fixture returns for that root.
+type blobGuardFixture struct {
+	pool    *TxPool
+	bc      *testBlockChain
+	key     *ecdsa.PrivateKey
+	from    common.Address
+	parent  *types.Block
+	roots   int64
+	missing <-chan *MissingBlobSidecar
+}
+
+func newBlobGuardFixture(t *testing.T) *blobGuardFixture {
+	t.Helper()
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+	bc := &testBlockChain{statedb: statedb, gasLimit: 1000000, chainHeadFeed: new(event.Feed), txMap: make(map[common.Hash]*types.Transaction)}
+	cfg := params.TestKaiaConfig("osaka")
+	cfg.Governance.KIP71.LowerBoundBaseFee = 1
+	cfg.Governance.KIP71.UpperBoundBaseFee = 1
+	poolCfg := testTxPoolConfig
+	blobCfg := DefaultBlobStorageConfig(t.TempDir())
+	poolCfg.BlobStorageConfig = &blobCfg
+	pool := NewTxPool(poolCfg, cfg, bc, &dummyGovModule{chainConfig: cfg})
+	t.Cleanup(pool.Stop)
+
+	key, _ := crypto.GenerateKey()
+	f := &blobGuardFixture{
+		pool: pool, bc: bc, key: key, from: crypto.PubkeyToAddress(key.PublicKey),
+		parent: bc.CurrentBlock(), missing: pool.SubscribeMissingBlobSidecars(),
+	}
+	testAddBalance(pool, f.from, big.NewInt(params.KAIA))
+	bc.blocks = new(sync.Map)
+	bc.blocks.Store(f.parent.Hash(), f.parent)
+	bc.stateByRoot = new(sync.Map)
+	return f
+}
+
+// blobTx returns a blob transaction of the sender with its sidecar.
+func (f *blobGuardFixture) blobTx(nonce uint64) *types.Transaction {
+	return blobTransaction(nonce, 100000, big.NewInt(1000), big.NewInt(100), f.pool.blobBaseFee, f.key, 1, nil)
+}
+
+// block returns a child of parent that contains the transactions (blob
+// transactions without their sidecars) and leaves the sender at the nonce.
+func (f *blobGuardFixture) block(parent *types.Block, nonce uint64, txs ...*types.Transaction) (*types.Block, *state.StateDB) {
+	f.roots++
+	root := common.BigToHash(big.NewInt(0x1000 + f.roots))
+	statedb := f.bc.statedb.Copy()
+	statedb.SetNonce(f.from, nonce)
+	f.bc.stateByRoot.Store(root, statedb)
+	body := make([]*types.Transaction, len(txs))
+	for i, tx := range txs {
+		body[i] = tx
+		if tx.Type() == types.TxTypeEthereumBlob {
+			body[i] = tx.WithoutBlobTxSidecar()
+		}
+	}
+	header := &types.Header{Number: new(big.Int).Add(parent.Number(), common.Big1), ParentHash: parent.Hash(), Time: big.NewInt(time.Now().Unix()), Root: root, Extra: []byte{byte(f.roots)}}
+	return types.NewBlock(header, body, nil), statedb
+}
+
+// preCommit sends the pre-commit event of the block.
+func (f *blobGuardFixture) preCommit(block *types.Block, statedb *state.StateDB) {
+	f.bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: statedb.Copy()})
+}
+
+// head makes the block the chain head and sends its head event.
+func (f *blobGuardFixture) head(block *types.Block) {
+	f.bc.blocks.Store(block.Hash(), block)
+	f.bc.head.Store(block)
+	f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: block})
+}
+
+// requireSaved waits until the sidecar of the transaction is in the blob
+// storage for the block, and checks that it was not reported as missing.
+func (f *blobGuardFixture) requireSaved(t *testing.T, block *types.Block, tx *types.Transaction) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case m := <-f.missing:
+			t.Fatalf("sidecar of block %v reported missing although the pool had it", m.BlockNum)
+		default:
+		}
+		got, err := f.pool.GetBlobSidecarFromStorage(block.Number(), 0)
+		if err == nil && got != nil {
+			require.Equal(t, tx.BlobTxSidecar().Commitments, got.Commitments)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sidecar of block %d was not saved: %v", block.NumberU64(), err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// requireInPool checks that the blob transaction is in the pool with its sidecar.
+func (f *blobGuardFixture) requireInPool(t *testing.T, tx *types.Transaction) {
+	t.Helper()
+	sidecar, err := f.pool.GetBlobSidecarFromPool(tx.Hash())
+	require.NoError(t, err)
+	require.NotNil(t, sidecar)
+}
+
+// requireNotTaken waits until the pool has handled the events sent so far and
+// checks that it is still on the given height with the blob transaction in it.
+func (f *blobGuardFixture) requireNotTaken(t *testing.T, height uint64, tx *types.Transaction) {
+	t.Helper()
+	waitPreCommitEventsHandled(t, f.pool)
+	waitHeadEventsHandled(t, f.pool)
+	require.Equal(t, height, poolHeight(f.pool), "there must be no early reset while a blob sidecar is at stake")
+	f.requireInPool(t, tx)
+}
+
+// TestPreCommitResetGuardsBlobSidecars: a node stores the blob sidecars of a
+// new head from its own pool, in the head event of the block, before the pool
+// is reset. An early reset removes transactions from the pool first, so the
+// pool does not take it while a blob transaction is in the new block or
+// anywhere in the pool.
+func TestPreCommitResetGuardsBlobSidecars(t *testing.T) {
+	t.Run("blob block: pre-commit event, then head event", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx := f.blobTx(0)
+		require.NoError(t, f.pool.AddRemote(tx))
+		block, statedb := f.block(f.parent, 1, tx)
+		f.preCommit(block, statedb)
+		f.requireNotTaken(t, 0, tx)
+		f.head(block)
+		f.requireSaved(t, block, tx)
+		waitPoolHead(t, f.pool, 1)
+		_, err := f.pool.GetBlobSidecarFromPool(tx.Hash())
+		require.Error(t, err, "the head event resets the pool after it stored the sidecar")
+	})
+	t.Run("blob block that the pool has no transaction of", func(t *testing.T) {
+		// The decision does not depend on the pool holding the transaction.
+		f := newBlobGuardFixture(t)
+		block, statedb := f.block(f.parent, 1, f.blobTx(0))
+		f.preCommit(block, statedb)
+		waitPreCommitEventsHandled(t, f.pool)
+		require.Equal(t, uint64(0), poolHeight(f.pool))
+		f.head(block)
+		waitPoolHead(t, f.pool, 1)
+	})
+	t.Run("two blob blocks, both pre-commit events before the first head event", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx0, tx1 := f.blobTx(0), f.blobTx(1)
+		require.NoError(t, f.pool.AddRemote(tx0))
+		require.NoError(t, f.pool.AddRemote(tx1))
+		block0, state0 := f.block(f.parent, 1, tx0)
+		block1, state1 := f.block(block0, 2, tx1)
+		f.preCommit(block0, state0)
+		f.preCommit(block1, state1)
+		f.requireNotTaken(t, 0, tx1)
+		f.head(block0)
+		f.requireSaved(t, block0, tx0)
+		f.head(block1)
+		f.requireSaved(t, block1, tx1)
+		waitPoolHead(t, f.pool, 2)
+	})
+	t.Run("plain block while the pool holds a blob transaction", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx := f.blobTx(0)
+		require.NoError(t, f.pool.AddRemote(tx))
+		plain, statedb := f.block(f.parent, 0)
+		f.preCommit(plain, statedb)
+		f.requireNotTaken(t, 0, tx)
+		f.head(plain)
+		waitPoolHead(t, f.pool, 1)
+		f.requireInPool(t, tx)
+	})
+	t.Run("plain block while the pool holds a queued blob transaction", func(t *testing.T) {
+		f := newBlobGuardFixture(t)
+		tx := f.blobTx(3) // nonce gap: queued, not pending
+		require.NoError(t, f.pool.AddRemote(tx))
+		pending, queued := f.pool.Stats()
+		require.Equal(t, []int{0, 1}, []int{pending, queued})
+		plain, statedb := f.block(f.parent, 0)
+		f.preCommit(plain, statedb)
+		f.requireNotTaken(t, 0, tx)
+	})
+	t.Run("plain block and no blob transaction in the pool: early reset", func(t *testing.T) {
+		// The pool reaches the block before any head event.
+		f := newBlobGuardFixture(t)
+		plain, statedb := f.block(f.parent, 0)
+		f.preCommit(plain, statedb)
+		waitPoolHead(t, f.pool, 1)
+	})
+	t.Run("plain candidate with a competing transaction, blob sibling becomes the head", func(t *testing.T) {
+		// The pool holds a blob transaction. A plain candidate includes
+		// another transaction of the same sender and nonce. Its early reset
+		// would move the nonce forward and evict the blob transaction with
+		// its sidecar. The candidate is never written; the block that
+		// becomes the head includes the blob transaction.
+		for _, order := range []string{"pre-commit event first", "head event first"} {
+			t.Run(order, func(t *testing.T) {
+				f := newBlobGuardFixture(t)
+				tx := f.blobTx(0)
+				require.NoError(t, f.pool.AddRemote(tx))
+				competing := pricedTransaction(0, 100000, big.NewInt(1000), f.key)
+				candidate, candidateState := f.block(f.parent, 1, competing)
+				canonical, _ := f.block(f.parent, 1, tx)
+
+				if order == "pre-commit event first" {
+					f.preCommit(candidate, candidateState)
+					f.requireNotTaken(t, 0, tx)
+					f.head(canonical)
+				} else {
+					f.head(canonical)
+					f.preCommit(candidate, candidateState)
+				}
+				f.requireSaved(t, canonical, tx)
+				waitPoolHead(t, f.pool, 1)
+			})
+		}
+	})
+	t.Run("blob transaction admitted after an early reset onto a block that is not written", func(t *testing.T) {
+		// The pool is on the state of an unwritten plain block when the blob
+		// transaction arrives. The head event of the block that is written
+		// instead stores the sidecar if that block includes the transaction,
+		// and leaves the transaction in the pool otherwise.
+		for _, included := range []bool{true, false} {
+			t.Run(fmt.Sprintf("sibling includes it=%v", included), func(t *testing.T) {
+				f := newBlobGuardFixture(t)
+				unwritten, statedb := f.block(f.parent, 0)
+				f.preCommit(unwritten, statedb)
+				waitPoolHead(t, f.pool, 1)
+
+				tx := f.blobTx(0)
+				require.NoError(t, f.pool.AddRemote(tx))
+				if included {
+					sibling, _ := f.block(f.parent, 1, tx)
+					f.head(sibling)
+					f.requireSaved(t, sibling, tx)
+					return
+				}
+				sibling, _ := f.block(f.parent, 0)
+				f.head(sibling)
+				// A plain child of the sibling shows that the pool is on the
+				// sibling; with the blob transaction in the pool its pre-commit event
+				// does not apply, its head event does.
+				child, _ := f.block(sibling, 0)
+				f.head(child)
+				waitPoolHead(t, f.pool, 2)
+				f.requireInPool(t, tx)
+				require.Empty(t, f.missing)
+			})
+		}
+	})
+}
+
+// TestRewindThenDelayedHeadStoresSidecar: the pool holds a blob transaction.
+// The chain is rewound and two replacement blocks are written; the first
+// includes the blob transaction. The head event of the second block is
+// handled before the head event of the first. The pool cannot walk from its
+// old head, which the rewind removed, so the reset for the second block gives
+// up and leaves the pool as it is (TestResetGivesUpWhenOldBranchCannotBeWalked).
+// The transaction is therefore still in the pool when the delayed head event
+// of the first block looks for it, and its sidecar is stored.
+func TestRewindThenDelayedHeadStoresSidecar(t *testing.T) {
+	f := newBlobGuardFixture(t)
+	tx := f.blobTx(0)
+	require.NoError(t, f.pool.AddRemote(tx))
+
+	// A plain block becomes the head; the blob transaction prevents an early reset.
+	old, oldState := f.block(f.parent, 0)
+	f.preCommit(old, oldState)
+	f.requireNotTaken(t, 0, tx)
+	f.head(old)
+	waitPoolHead(t, f.pool, 1)
+	f.requireInPool(t, tx)
+
+	// Rewind, then two replacement blocks.
+	f.bc.blocks.Delete(old.Hash())
+	first, firstState := f.block(f.parent, 1, tx)
+	second, _ := f.block(first, 1)
+	f.preCommit(first, firstState)
+	f.bc.blocks.Store(first.Hash(), first)
+	f.head(second)
+	f.requireNotTaken(t, 1, tx)
+
+	f.bc.chainHeadFeed.Send(ChainHeadEvent{Block: first})
+	f.requireSaved(t, first, tx)
+}
+
+// raisedPriceGovModule raises the base fee from the given block on.
+type raisedPriceGovModule struct {
+	dummyGovModule
+	from atomic.Uint64
+}
+
+func (m *raisedPriceGovModule) GetParamSet(blockNum uint64) gov.ParamSet {
+	pset := m.dummyGovModule.GetParamSet(blockNum)
+	if from := m.from.Load(); from != 0 && blockNum >= from {
+		pset.LowerBoundBaseFee, pset.UpperBoundBaseFee = 50, 50
+	}
+	return pset
+}
+
+// The parameters of the next block are read from the state of a block. An early
+// reset must leave them, and the head that the pool reports, to the head event.
+func TestPreCommitResetLeavesPriceToHeadEvent(t *testing.T) {
+	f := newBlobGuardFixture(t)
+	module := &raisedPriceGovModule{dummyGovModule: *f.pool.govModule.(*dummyGovModule)}
+	f.pool.mu.Lock()
+	f.pool.govModule = module
+	f.pool.mu.Unlock()
+	head := func(price int64, block *types.Block) func() bool {
+		return func() bool {
+			return f.pool.GasPrice().Int64() == price && f.pool.Head().Hash() == block.Hash()
+		}
+	}
+
+	first, firstState := f.block(f.parent, 0)
+	f.preCommit(first, firstState)
+	waitPoolHead(t, f.pool, 1)
+	require.True(t, head(2, f.parent)())
+
+	// The next block needs the price of the first one, so there is no early reset
+	// to it before the head event of the first one.
+	second, secondState := f.block(first, 1)
+	f.preCommit(second, secondState)
+	waitPreCommitEventsHandled(t, f.pool)
+	require.Equal(t, uint64(1), poolHeight(f.pool))
+
+	module.from.Store(2)
+	reads := f.bc.stateReads.Load()
+	f.head(first)
+	require.Eventually(t, head(50, first), 5*time.Second, time.Millisecond)
+	require.Equal(t, reads, f.bc.stateReads.Load(), "the head event must not read the state again")
+	f.head(second)
+	require.Eventually(t, head(50, second), 5*time.Second, time.Millisecond)
+	require.Equal(t, uint64(2), poolHeight(f.pool))
+}
+
+// recordingTxPoolModule recognizes the transactions of one sender.
+type recordingTxPoolModule struct {
+	from      common.Address
+	preResets atomic.Int64
+	resets    atomic.Int64
+	oldHeads  [2]atomic.Pointer[types.Header] // of the last PreReset and PostReset
+}
+
+func (m *recordingTxPoolModule) PreAddTx(*types.Transaction, bool) error { return nil }
+
+func (m *recordingTxPoolModule) IsModuleTx(tx *types.Transaction) bool {
+	from, _ := deriveSender(tx)
+	return from == m.from
+}
+func (m *recordingTxPoolModule) GetCheckBalance() func(*types.Transaction) error { return nil }
+
+func (m *recordingTxPoolModule) IsReady(map[uint64]*types.Transaction, uint64, types.Transactions) bool {
+	return true
+}
+
+func (m *recordingTxPoolModule) PreReset(oldHead, _ *types.Header) []common.Hash {
+	m.oldHeads[0].Store(oldHead)
+	m.preResets.Add(1)
+	return nil
+}
+
+func (m *recordingTxPoolModule) PostReset(oldHead, _ *types.Header, _, _ map[common.Address]types.Transactions) {
+	m.oldHeads[1].Store(oldHead)
+	m.resets.Add(1)
+}
+
+// A module checks its transactions against the chain, which does not have the
+// block at an early reset.
+func TestPreCommitResetWaitsForModuleTx(t *testing.T) {
+	f := newBlobGuardFixture(t)
+	module := &recordingTxPoolModule{from: f.from}
+	f.pool.RegisterTxPoolModule(module)
+
+	// No module transaction in the pool: the module hears of the block once it is the head.
+	first, firstState := f.block(f.parent, 0)
+	f.preCommit(first, firstState)
+	waitPoolHead(t, f.pool, 1)
+	require.Zero(t, module.preResets.Load()+module.resets.Load())
+
+	// One arrives before the head event, which then resets the pool in full.
+	require.NoError(t, f.pool.AddRemote(pricedTransaction(0, 100000, big.NewInt(1000), f.key)))
+	reads := f.bc.stateReads.Load()
+	f.head(first)
+	require.Eventually(t, func() bool { return module.resets.Load() == 1 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, reads+1, f.bc.stateReads.Load())
+	for i := range module.oldHeads {
+		require.Equal(t, f.parent.Hash(), module.oldHeads[i].Load().Hash(), "both hooks get the same heads")
+	}
+
+	second, secondState := f.block(first, 1)
+	f.preCommit(second, secondState)
+	waitPreCommitEventsHandled(t, f.pool)
+	require.Equal(t, uint64(1), poolHeight(f.pool))
+	f.head(second)
+	waitPoolHead(t, f.pool, 2)
+	require.Eventually(t, func() bool { return module.resets.Load() == 2 }, 5*time.Second, time.Millisecond)
+	require.Zero(t, f.pool.all.Count())
+
+	// Without one, the head event only runs the two module hooks.
+	third, thirdState := f.block(second, 1)
+	f.preCommit(third, thirdState)
+	waitPoolHead(t, f.pool, 3)
+	require.Equal(t, int64(2), module.preResets.Load())
+	reads = f.bc.stateReads.Load()
+	f.head(third)
+	require.Eventually(t, func() bool { return module.resets.Load() == 3 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, int64(3), module.preResets.Load())
+	require.Equal(t, reads, f.bc.stateReads.Load())
+}
+
+// A node that does not build blocks resets its pool only at the head event.
+func TestPreCommitResetOnlyIfConfigured(t *testing.T) {
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+	bc := &testBlockChain{statedb: statedb, gasLimit: 10000000, chainHeadFeed: new(event.Feed)}
+	config := testTxPoolConfig
+	config.PreCommitReset = false
+	pool := NewTxPool(config, params.TestChainConfig, bc, &dummyGovModule{chainConfig: params.TestChainConfig})
+	defer pool.Stop()
+
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1), ParentHash: bc.CurrentBlock().Hash()}, nil, nil)
+	require.Zero(t, bc.chainPreCommitFeed.Send(ChainPreCommitEvent{Block: block, State: statedb.Copy()}))
+	bc.head.Store(block)
+	bc.chainHeadFeed.Send(ChainHeadEvent{Block: block})
+	waitPoolHead(t, pool, 1)
+	require.Equal(t, block.Hash(), pool.Head().Hash())
+}
+
+// A transaction that the pool has already takes the sender and the fee payer from there.
+func TestAddTxReusesKnownSender(t *testing.T) {
+	queued := captureSenderRecovery(t)
+	pool, key := setupTxPool()
+	defer pool.Stop()
+	payer, _ := crypto.GenerateKey()
+	testAddBalance(pool, crypto.PubkeyToAddress(payer.PublicKey), big.NewInt(params.KAIA))
+	tx := feeDelegatedTx(0, 40000, big.NewInt(1), big.NewInt(0), key, payer)
+	require.NoError(t, pool.AddRemote(tx))
+
+	signer := &senderCountingSigner{Signer: pool.signer}
+	pool.signer = signer
+	again := func(tx *types.Transaction) *types.Transaction {
+		data, err := rlp.EncodeToBytes(tx)
+		require.NoError(t, err)
+		decoded := new(types.Transaction)
+		require.NoError(t, rlp.DecodeBytes(data, decoded))
+		return decoded
+	}
+	known := again(tx)
+	require.ErrorContains(t, pool.AddRemote(known), "known transaction")
+	require.ErrorContains(t, pool.AddRemotes([]*types.Transaction{again(tx)})[0], "known transaction")
+	require.Empty(t, queued())
+	_, err := types.SenderPubkey(signer, known)
+	require.NoError(t, err)
+	_, err = types.SenderFeePayerPubkey(signer, known)
+	require.NoError(t, err)
+	require.Zero(t, signer.recovered.Load())
+	require.NoError(t, pool.AddRemote(again(transaction(1, 100000, key))))
+	require.NotZero(t, signer.recovered.Load())
 }

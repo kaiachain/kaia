@@ -360,6 +360,7 @@ func New(ctx *node.ServiceContext, config *Config) (*CN, error) {
 
 	blobStorageConfig := blockchain.DefaultBlobStorageConfig(chainDB.GetDBConfig().Dir)
 	config.TxPool.BlobStorageConfig = &blobStorageConfig
+	config.TxPool.PreCommitReset = ctx.NodeType() == common.CONSENSUSNODE && !config.WorkerDisable
 
 	cn.txPool = blockchain.NewTxPool(config.TxPool, cn.chainConfig, bc, mGov)
 	bc.SetTxLookup(cn.txPool.Get)

@@ -178,6 +178,7 @@ type BlockChain struct {
 	chainSideFeed      event.Feed
 	chainHeadFeed      event.Feed
 	chainPreCommitFeed event.Feed
+	hasPreCommitSub    atomic.Bool // whether anyone has subscribed to chainPreCommitFeed
 	logsFeed           event.Feed
 	scope              event.SubscriptionScope
 	genesisBlock       *types.Block
@@ -1635,8 +1636,8 @@ func (bc *BlockChain) WriteBlockWithState(block *types.Block, receipts []*types.
 // writeBlockWithState writes the block and all associated state to the database.
 // If BlockChain.parallelDBWrite is true, it calls writeBlockWithStateParallel.
 // If not, it calls writeBlockWithStateSerial.
-// When announce is set, a ChainPreCommitEvent is published so subscribers can
-// prepare for the new head in parallel; bulk (sync) inserts skip it.
+// If announce is set, announceChainPreCommit lets subscribers prepare for the new
+// head in parallel.
 func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.Receipt, stateDB *state.StateDB, announce bool) (WriteResult, error) {
 	if announce {
 		bc.announceChainPreCommit(block, stateDB)
@@ -2891,13 +2892,16 @@ func (bc *BlockChain) SubscribeChainHeadEvent(ch chan<- ChainHeadEvent) event.Su
 
 // SubscribeChainPreCommitEvent registers a subscription of ChainPreCommitEvent.
 func (bc *BlockChain) SubscribeChainPreCommitEvent(ch chan<- ChainPreCommitEvent) event.Subscription {
+	bc.hasPreCommitSub.Store(true)
 	return bc.scope.Track(bc.chainPreCommitFeed.Subscribe(ch))
 }
 
 // announceChainPreCommit publishes the upcoming head with a private copy of its
 // post-execution state. Blocks not extending the current head are skipped.
+// With FlatTrie nothing is announced: a copy of the state reads the domains
+// that the commit of the block is writing.
 func (bc *BlockChain) announceChainPreCommit(block *types.Block, stateDB *state.StateDB) {
-	if block.ParentHash() != bc.CurrentBlock().Hash() {
+	if !bc.hasPreCommitSub.Load() || bc.db.GetDomainsManager() != nil || block.ParentHash() != bc.CurrentBlock().Hash() {
 		return
 	}
 	ev := ChainPreCommitEvent{Block: block, State: stateDB.Copy()}

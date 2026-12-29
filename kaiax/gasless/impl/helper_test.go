@@ -77,10 +77,9 @@ var (
 )
 
 type testBlockChain struct {
-	statedb            *state.StateDB
-	gasLimit           uint64
-	chainHeadFeed      *event.Feed
-	chainPreCommitFeed event.Feed
+	statedb       *state.StateDB
+	gasLimit      uint64
+	chainHeadFeed *event.Feed
 }
 
 func (bc *testBlockChain) CurrentBlock() *types.Block {
@@ -108,7 +107,7 @@ func (bc *testBlockChain) SubscribeChainHeadEvent(ch chan<- blockchain.ChainHead
 }
 
 func (bc *testBlockChain) SubscribeChainPreCommitEvent(ch chan<- blockchain.ChainPreCommitEvent) event.Subscription {
-	return bc.chainPreCommitFeed.Subscribe(ch)
+	panic("not implemented")
 }
 
 type dummyGovModule struct {
