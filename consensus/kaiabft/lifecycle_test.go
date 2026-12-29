@@ -132,12 +132,34 @@ func TestSetBroadcasterRegistersValidator(t *testing.T) {
 	}
 }
 
+// Only the proposer of the current round builds a block, or the one of round 0 if the
+// state machine has not reached the height yet.
+func TestSubmitTransactionsOnlyAsProposer(t *testing.T) {
+	other := common.HexToAddress("0x00000000000000000000000000000000000000ee")
+	for name, view := range map[string]*bft.View{
+		"this height":     {Sequence: big.NewInt(3), Round: big.NewInt(1)},
+		"previous height": {Sequence: big.NewInt(2), Round: big.NewInt(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig()})
+			mValset := valset_mock.NewMockValsetModule(ctrl)
+			mValset.EXPECT().GetProposer(uint64(3), view.Sequence.Uint64()-2).Return(other, nil)
+			b.valsetModule = mValset
+			b.run = &run{executor: mocks.NewMockExecutor(ctrl)} // no calls expected
+			b.currentView.Store(view)
+			require.Nil(t, <-b.SubmitTransactions(nil, nil, &types.Header{Number: big.NewInt(3)}, nil))
+		})
+	}
+}
+
 // A validator outside the qualified set does not execute or seal.
 func TestSubmitTransactionsSkipsNonQualified(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig()})
 	other := common.HexToAddress("0x00000000000000000000000000000000000000ee")
 	mValset := valset_mock.NewMockValsetModule(ctrl)
+	mValset.EXPECT().GetProposer(uint64(3), uint64(0)).Return(b.address, nil)
 	mValset.EXPECT().GetQualifiedValidators(uint64(3)).Return([]common.Address{other}, nil)
 	b.valsetModule = mValset
 	b.run = &run{executor: mocks.NewMockExecutor(ctrl)} // no calls expected

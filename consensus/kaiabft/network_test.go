@@ -17,6 +17,7 @@
 package kaiabft
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/big"
@@ -83,9 +84,11 @@ type engineNode struct {
 	heads   chan struct{}
 	quit    chan struct{}
 
-	// Faults that a test sets before the network starts.
-	build func(number uint64) error      // runs while a block is executed
-	store func(block *types.Block) error // refuses a block
+	// Hooks that a test sets before the network starts.
+	build   func(number uint64) error                             // runs while a block is built
+	execute func(ctx context.Context, header *types.Header) error // runs while a proposal is executed
+	arrive  func(block *types.Block)                              // runs before a block is stored
+	store   func(block *types.Block) error                        // refuses a block
 }
 
 // netChain is the chain of one node.
@@ -132,6 +135,8 @@ func (c *netChain) ValidateProposalHeader(header *types.Header) error {
 
 func (c *netChain) ValidateProposalExecution(*types.Block) error { return nil }
 
+func (c *netChain) PrunableStateAt(common.Hash, uint64) (*state.StateDB, error) { return nil, nil }
+
 // netExecutor builds an empty block that is different on every node.
 type netExecutor struct {
 	consensus.Executor
@@ -153,6 +158,10 @@ func (e *netExecutor) Execute(*types.TransactionsByPriceAndNonce, *event.TypeMux
 		}
 	}
 	return &consensus.ExecutionResult{}, nil
+}
+
+func (e *netExecutor) ProcessBlock(ctx context.Context, _ []*types.Transaction) (*consensus.ExecutionResult, error) {
+	return &consensus.ExecutionResult{}, e.node.execute(ctx, e.header.Load())
 }
 
 func (e *netExecutor) FinalizeState(*consensus.ExecutionResult) (*types.Block, error) {
@@ -236,7 +245,10 @@ func (n *engineNode) work() {
 	var results <-chan *consensus.ExecutionResult
 	for {
 		select {
-		case <-n.newSeq.Chan():
+		case ev := <-n.newSeq.Chan():
+			if !ev.Data.(consensus.NewSequenceEvent).IsProposer {
+				continue
+			}
 			time.Sleep(time.Second) // the block interval
 			head := n.chain.CurrentBlock()
 			header := &types.Header{
@@ -260,6 +272,9 @@ func (n *engineNode) work() {
 
 // insert stores a block on top of the chain and sends it to the other nodes.
 func (n *engineNode) insert(block *types.Block) {
+	if n.arrive != nil {
+		n.arrive(block)
+	}
 	n.chain.mu.Lock()
 	head := n.chain.blocks[len(n.chain.blocks)-1]
 	if block.ParentHash() != head.Hash() || (n.store != nil && n.store(block) != nil) {
@@ -457,17 +472,15 @@ func TestEngineNetwork(t *testing.T) {
 			round: 1,
 		},
 		{
-			// The blocks of height 2 are ready only in the second round, whose
-			// proposer must send one proposal.
-			name: "slow builds",
+			// The first proposer has its block only in the second round, whose
+			// proposer builds another one.
+			name: "slow build",
 			setup: func(s *engineNet) {
-				for _, n := range s.nodes {
-					n.build = func(number uint64) error {
-						if number == 2 {
-							time.Sleep(timeout + time.Second)
-						}
-						return nil
+				s.nodes[s.proposer(2, 0)].build = func(number uint64) error {
+					if number == 2 {
+						time.Sleep(timeout + time.Second)
 					}
+					return nil
 				}
 			},
 			round: 1,
@@ -502,8 +515,8 @@ func TestEngineNetwork(t *testing.T) {
 	}
 }
 
-// The proposer of a round has no block, because its build failed. It asks its worker
-// for another one and proposes that in the same round.
+// The proposer of a round has no block, because its build failed. The next round
+// decides the height.
 func TestEngineProposerWithoutBlock(t *testing.T) {
 	for _, engines := range []string{"kkkk", "iiki"} {
 		t.Run(engines, func(t *testing.T) {
@@ -521,9 +534,9 @@ func TestEngineProposerWithoutBlock(t *testing.T) {
 				}
 				s.start()
 				defer s.stop()
-				s.waitHeight(2, 3*roundTimeout*time.Millisecond)
-				require.Equal(t, uint64(1), s.round(2))
-				require.Equal(t, s.addrs[proposer.id], s.nodes[0].chain.blocks[2].Header().Rewardbase)
+				s.waitHeight(2, 8*roundTimeout*time.Millisecond)
+				require.True(t, failed)
+				require.Equal(t, uint64(2), s.round(2))
 				s.waitHeight(4, 3*roundTimeout*time.Millisecond)
 			})
 		})

@@ -14,7 +14,10 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the Kaia library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package kaiabft implements a BFT consensus engine.
+// Package kaiabft implements a BFT consensus engine with speculative execution.
+//
+// Validators other than the proposer execute the proposal in the background
+// and put the result in a cache. InsertChain uses it to skip re-execution.
 //
 // Its rules are those of istanbul/core, including the recovery with prepared
 // certificates in rounds above zero after the Permissionless fork (recovery.go).
@@ -159,12 +162,11 @@ type backend struct {
 	chainInitCh   chan struct{}
 	chainInitOnce sync.Once
 
-	// Speculative execution (cache set in Start from chain type assertion;
-	// cancel/wg track the in-flight goroutine launched by the machine).
+	// Speculative execution. specCache is nil if the chain is not a BlockChain.
 	specCache  *blockchain.SpeculativeResultCache
 	specCancel context.CancelFunc
 	specWg     sync.WaitGroup
-	specMu     sync.Mutex
+	txLookup   func(common.Hash) *types.Transaction // finds a transaction in the pool, or nil
 }
 
 // ---------------------------------------------------------------------------
@@ -192,9 +194,9 @@ func (b *backend) Start(chain consensus.ChainReader, executor consensus.Executor
 		b.chain = chain
 	}
 
-	// Grab the speculative cache from the concrete BlockChain if available.
 	if bc, ok := chain.(*blockchain.BlockChain); ok {
 		b.specCache = bc.SpeculativeCache()
+		b.txLookup = bc.TxLookup()
 	}
 
 	// The machine asks for the first block before it returns from start.
@@ -282,21 +284,20 @@ func (b *backend) buildBlock(bd *build, txs *types.TransactionsByPriceAndNonce, 
 		}
 	}()
 
-	if cv, ok := b.currentView.Load().(*bft.View); ok && cv != nil &&
-		cv.Sequence.Cmp(header.Number) == 0 {
-		proposer, err := b.valsetModule.GetProposer(cv.Sequence.Uint64(), cv.Round.Uint64())
-		if err != nil {
-			logger.Warn("Failed to resolve proposer for local block execution",
-				"number", header.Number.Uint64(), "viewSeq", cv.Sequence.Uint64(),
-				"viewRound", cv.Round.Uint64(), "self", b.address, "err", err)
-		} else if proposer != b.address {
-			logger.Debug("Skipping local block execution on non-proposer",
-				"number", header.Number.Uint64(), "proposer", proposer)
-			return nil
-		}
+	// A height that the state machine has not reached yet starts at round 0.
+	round := uint64(0)
+	if cv, ok := b.currentView.Load().(*bft.View); ok && cv.Sequence.Cmp(header.Number) == 0 {
+		round = cv.Round.Uint64()
 	}
-	// If currentView is stale or unavailable, fall through to the legacy
-	// full execution path as a defensive fallback.
+	proposer, err := b.valsetModule.GetProposer(header.Number.Uint64(), round)
+	if err != nil {
+		logger.Warn("Failed to resolve proposer for local block execution",
+			"number", header.Number.Uint64(), "round", round, "self", b.address, "err", err)
+	} else if proposer != b.address {
+		logger.Debug("Skipping local block execution on non-proposer",
+			"number", header.Number.Uint64(), "round", round, "proposer", proposer)
+		return nil
+	}
 
 	validators, err := b.valsetModule.GetQualifiedValidators(header.Number.Uint64())
 	if err != nil {
@@ -334,7 +335,6 @@ func (b *backend) buildBlock(bd *build, txs *types.TransactionsByPriceAndNonce, 
 	result.FinalizeTime = time.Since(finalizeStart)
 	result.Block = block
 
-	// Every qualified validator logs this, not only the proposer.
 	logger.Info("Prepared new block",
 		"number", result.Block.Number(),
 		"hash", result.Block.Hash(),
@@ -815,116 +815,107 @@ func (b *backend) committedSealPreimage(view *bft.View, digest common.Hash) []by
 // Speculative execution
 // ---------------------------------------------------------------------------
 
-// startSpeculativeExecution validates the proposed block in a background
-// goroutine and populates the speculative cache so InsertChain can skip
-// re-execution. Cancels any prior in-flight execution. Caller (the machine)
-// owns the decision of when to trigger; this method owns the execution.
+// startSpeculativeExecution executes an accepted proposal in a goroutine while the
+// votes are collected, and puts the result in the speculative cache, so that
+// InsertChain does not execute the block again. There is nothing to do for a block
+// that this node built or executed before and that a later round proposes again.
 func (b *backend) startSpeculativeExecution(proposal bft.Proposal) {
 	block, ok := proposal.(*types.Block)
+	if !ok || b.specCache == nil {
+		return
+	}
+	hash := block.Hash()
 	b.sealMu.Lock()
-	r := b.run
+	r, own := b.run, b.proposedBlockHash == hash
 	b.sealMu.Unlock()
-	if !ok || b.specCache == nil || r == nil {
+	if r == nil || own || b.specCache.HasResult(hash) {
 		return
 	}
 
-	b.specMu.Lock()
-	if b.specCancel != nil {
-		b.specCancel()
-	}
+	b.cancelSpeculativeExecution()
 	ctx, cancel := context.WithCancel(context.Background())
 	b.specCancel = cancel
-	b.specMu.Unlock()
 
-	blockHash := block.Hash()
-	entry := b.specCache.Reserve(blockHash)
-
-	// Adopt pool-known senders; kick async ecrecover for the rest.
-	signer := types.MakeSigner(b.chain.Config(), block.Number())
-	blockchain.WarmSenders(signer, block, b.chain.TxLookup())
-
-	executor := r.executor.Clone()
-
-	parentHeader := b.chain.GetHeader(block.ParentHash(), block.NumberU64()-1)
-	if parentHeader == nil {
-		entry.Complete(nil, errors.New("parent header not found"))
-		cancel()
-		return
-	}
-
-	// Warm trie-node cache for spec-exec; ctx ties prefetch to this round.
-	b.specWg.Add(1)
-	go func() {
-		defer b.specWg.Done()
-		blockchain.PrefetchBlockState(ctx, b.chain, parentHeader.Root, block.NumberU64(), block.Transactions(), signer)
-	}()
-
+	entry := b.specCache.Reserve(hash)
 	b.specWg.Add(1)
 	go func() {
 		defer b.specWg.Done()
 		defer cancel()
-
-		// PrunableStateAt marks obsolete trie nodes for live pruning the same
-		// way InsertChain's normal path does; falls back to StateAt when
-		// pruning is disabled.
-		parentState, err := b.chain.PrunableStateAt(parentHeader.Root, parentHeader.Number.Uint64())
-		if err != nil {
-			entry.Complete(nil, err)
-			return
-		}
-
-		if err := executor.ResetWithState(parentState, block.Header()); err != nil {
-			entry.Complete(nil, err)
-			return
-		}
-
-		select {
-		case <-ctx.Done():
-			entry.Complete(nil, ctx.Err())
-			return
+		result, err := b.executeProposal(ctx, r.executor, block)
+		entry.Complete(result, err)
+		switch {
+		case err == nil:
+			logger.Debug("Speculative execution completed",
+				"number", block.NumberU64(), "hash", hash, "txs", len(block.Transactions()))
+		case errors.Is(err, context.Canceled):
+			logger.Debug("Speculative execution cancelled", "number", block.NumberU64(), "hash", hash)
 		default:
+			logger.Warn("Speculative execution failed", "number", block.NumberU64(), "hash", hash, "err", err)
 		}
-
-		// ProcessBlock delegates to StateProcessor.Process() which already
-		// applies rewards and computes the state root — do NOT call
-		// FinalizeState again.
-		result, err := executor.ProcessBlock(ctx, block.Transactions())
-		if err != nil {
-			entry.Complete(nil, err)
-			return
-		}
-
-		// Pre-compute bloom + receipt hash so InsertChain can validate the
-		// header without re-deriving them; both are O(n) over receipts and
-		// dominate ValidateState time.
-		bloom := types.CreateBloom(result.Receipts)
-		receiptHash := types.DeriveReceiptsRoot(result.Receipts, block.Number())
-
-		entry.Complete(&blockchain.SpeculativeResult{
-			State:            result.State,
-			Receipts:         result.Receipts,
-			Logs:             result.Logs,
-			UsedGas:          result.UsedGas,
-			InternalTxTraces: result.InternalTxTraces,
-			ProcessStats: blockchain.ProcessStats{
-				BeforeApplyTxs: result.BeforeApplyTxs,
-				AfterApplyTxs:  result.AfterApplyTxs,
-				AfterFinalize:  result.AfterFinalize,
-			},
-			Bloom:       bloom,
-			ReceiptHash: receiptHash,
-		}, nil)
-
-		logger.Info("Speculative execution completed",
-			"number", block.NumberU64(), "hash", blockHash, "txs", len(block.Transactions()))
 	}()
 }
 
-// cancelSpeculativeExecution signals any in-flight speculative execution to
-// abort. Safe to call when nothing is running.
+// executeProposal executes a block like InsertChain does. The block is not decided
+// yet, so a panic only fails this execution. If the block is decided, InsertChain
+// executes it again.
+func (b *backend) executeProposal(ctx context.Context, executor consensus.Executor, block *types.Block) (result *blockchain.SpeculativeResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result, err = nil, fmt.Errorf("panic: %v", r)
+		}
+	}()
+
+	parent := b.chain.GetHeader(block.ParentHash(), block.NumberU64()-1)
+	if parent == nil {
+		return nil, errors.New("parent header not found")
+	}
+
+	// Copy the senders from the pool and recover the others in the background.
+	signer := types.MakeSigner(b.chain.Config(), block.Number())
+	blockchain.WarmSenders(signer, block, b.txLookup)
+
+	// Load the accounts into the trie cache until the execution ends.
+	b.specWg.Add(1)
+	go func() {
+		defer b.specWg.Done()
+		blockchain.PrefetchBlockState(ctx, b.chain, parent.Root, block.Transactions(), signer)
+	}()
+
+	// PrunableStateAt marks obsolete trie nodes for live pruning the same way
+	// InsertChain's normal path does; falls back to StateAt when pruning is disabled.
+	parentState, err := b.chain.PrunableStateAt(parent.Root, parent.Number.Uint64())
+	if err != nil {
+		return nil, err
+	}
+	executor = executor.Clone()
+	if err := executor.ResetWithState(parentState, block.Header()); err != nil {
+		return nil, err
+	}
+
+	res, err := executor.ProcessBlock(ctx, block.Transactions())
+	if err != nil {
+		return nil, err
+	}
+	return &blockchain.SpeculativeResult{
+		State:            res.State,
+		Receipts:         res.Receipts,
+		Logs:             res.Logs,
+		UsedGas:          res.UsedGas,
+		InternalTxTraces: res.InternalTxTraces,
+		ProcessStats: blockchain.ProcessStats{
+			BeforeApplyTxs: res.BeforeApplyTxs,
+			AfterApplyTxs:  res.AfterApplyTxs,
+			AfterFinalize:  res.AfterFinalize,
+		},
+		// InsertChain compares these with the header and does not derive them again.
+		Bloom:       types.CreateBloom(res.Receipts),
+		ReceiptHash: types.DeriveReceiptsRoot(res.Receipts, block.Number()),
+	}, nil
+}
+
+// cancelSpeculativeExecution stops the running speculative execution before its next
+// transaction.
 func (b *backend) cancelSpeculativeExecution() {
-	b.specMu.Lock()
-	defer b.specMu.Unlock()
 	if b.specCancel != nil {
 		b.specCancel()
 		b.specCancel = nil

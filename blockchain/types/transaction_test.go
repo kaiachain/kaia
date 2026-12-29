@@ -43,6 +43,7 @@ import (
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/rlp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The values in those tests are from the Transaction Tests
@@ -1375,4 +1376,47 @@ func TestTransactionWithoutBlobTxSidecar(t *testing.T) {
 		expectedSize := tx.SizeWithoutBlobTxSidecar()
 		assert.Equal(t, expectedSize, resultSize, "calculated size should match SizeWithoutBlobTxSidecar")
 	})
+}
+
+func TestCopySenderFrom(t *testing.T) {
+	senderKey, sender := defaultTestKey()
+	feePayerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	feePayer := crypto.PubkeyToAddress(feePayerKey.PublicKey)
+	signer := LatestSignerForChainID(common.Big2)
+
+	legacy, err := SignTx(NewTransaction(0, sender, common.Big1, 21000, common.Big1, nil), signer, senderKey)
+	require.NoError(t, err)
+	feeDelegated, err := NewTransactionWithMap(TxTypeFeeDelegatedValueTransfer, map[TxValueKeyType]interface{}{
+		TxValueKeyNonce: uint64(0), TxValueKeyFrom: sender, TxValueKeyTo: sender, TxValueKeyAmount: common.Big1,
+		TxValueKeyGasLimit: uint64(21000), TxValueKeyGasPrice: common.Big1, TxValueKeyFeePayer: feePayer,
+	})
+	require.NoError(t, err)
+	require.NoError(t, feeDelegated.SignWithKeys(signer, []*ecdsa.PrivateKey{senderKey}))
+	require.NoError(t, feeDelegated.SignFeePayerWithKeys(signer, []*ecdsa.PrivateKey{feePayerKey}))
+
+	for _, known := range []*Transaction{legacy, feeDelegated} {
+		enc, err := rlp.EncodeToBytes(known)
+		require.NoError(t, err)
+		tx := new(Transaction)
+		require.NoError(t, rlp.DecodeBytes(enc, tx))
+
+		tx.CopySenderFrom(nil)
+		tx.CopySenderFrom(known)
+		require.Nil(t, tx.from.Load(), "the known transaction has no recovered sender yet")
+
+		if known.IsFeeDelegatedTransaction() {
+			_, err = SenderPubkey(signer, known)
+			require.NoError(t, err)
+			_, err = SenderFeePayerPubkey(signer, known)
+		} else {
+			_, err = Sender(signer, known)
+		}
+		require.NoError(t, err)
+		tx.CopySenderFrom(known)
+		require.Equal(t, known.from.Load(), tx.from.Load())
+		require.NotNil(t, tx.from.Load())
+		require.Equal(t, known.feePayer.Load(), tx.feePayer.Load())
+		require.Equal(t, known.IsFeeDelegatedTransaction(), tx.feePayer.Load() != nil)
+	}
 }

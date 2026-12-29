@@ -69,6 +69,7 @@ func TestOverlappingBuildsUseTheirOwnExecutor(t *testing.T) {
 	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig()})
 	valsetModule := valset_mock.NewMockValsetModule(gomock.NewController(t))
 	valsetModule.EXPECT().GetQualifiedValidators(gomock.Any()).Return([]common.Address{b.address}, nil).AnyTimes()
+	valsetModule.EXPECT().GetProposer(gomock.Any(), gomock.Any()).Return(b.address, nil).AnyTimes()
 	b.valsetModule = valsetModule
 	executor := &gatedExecutor{executing: make(chan struct{}), release: make(chan struct{}), finalized: make(chan [2]uint64, 2)}
 	b.run = &run{executor: executor}
@@ -168,6 +169,7 @@ func TestRepeatedBuildRequest(t *testing.T) {
 	b, _ := newTestBackend(t, chain)
 	valsetModule := valset_mock.NewMockValsetModule(gomock.NewController(t))
 	valsetModule.EXPECT().GetQualifiedValidators(gomock.Any()).Return([]common.Address{b.address}, nil).AnyTimes()
+	valsetModule.EXPECT().GetProposer(gomock.Any(), gomock.Any()).Return(b.address, nil).AnyTimes()
 	b.valsetModule = valsetModule
 	executor := &gatedExecutor{executing: make(chan struct{}), release: make(chan struct{}), finalized: make(chan [2]uint64, 5)}
 	b.run = &run{executor: executor}

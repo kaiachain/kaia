@@ -420,12 +420,6 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 	} else {
 		logger.Debug("Accepted preprepare, moving to Preprepared",
 			"seq", m.sequence, "round", m.round, "from", src, "hash", pp.Proposal.Hash())
-		// Speculative execution (kaiabft-specific).
-		if !m.isProposer() {
-			m.b.startSpeculativeExecution(pp.Proposal)
-		}
-
-		// Accept preprepare and move to Preprepared state
 		m.acceptPreprepare(pp)
 		m.setState(statePreprepared)
 		m.sendPrepare()
@@ -718,7 +712,7 @@ func (m *machine) startNewRound(round *big.Int) {
 		m.b.startSealHeight(seq)
 	}
 
-	// Cancel any in-flight speculative execution from the previous round.
+	// Cancel the speculative execution of the previous round or height.
 	m.b.cancelSpeculativeExecution()
 
 	// Reset round state.
@@ -1130,6 +1124,7 @@ func proposalNumberMatchesView(pp *bft.Preprepare) bool {
 func (m *machine) acceptPreprepare(pp *bft.Preprepare) {
 	m.consensusTimestamp = time.Now()
 	m.preprepare = pp
+	m.b.startSpeculativeExecution(pp.Proposal)
 	m.postPrepreparedEvent(pp)
 }
 

@@ -28,8 +28,9 @@ type stateAtReader interface {
 	StateAt(root common.Hash) (*state.StateDB, error)
 }
 
-// PrefetchBlockState warms the trieDB node cache via a disposable StateDB.
-func PrefetchBlockState(ctx context.Context, stateReader stateAtReader, parentRoot common.Hash, blockNumber uint64, txs []*types.Transaction, signer types.Signer) {
+// PrefetchBlockState warms the trieDB node cache via a disposable StateDB. It only reads
+// the transactions, because the execution validates the same objects at the same time.
+func PrefetchBlockState(ctx context.Context, stateReader stateAtReader, parentRoot common.Hash, txs []*types.Transaction, signer types.Signer) {
 	if stateReader == nil || len(txs) == 0 {
 		return
 	}
@@ -48,15 +49,13 @@ func PrefetchBlockState(ctx context.Context, stateReader stateAtReader, parentRo
 			return
 		default:
 		}
-		if _, err := tx.ValidateSender(signer, statedb, blockNumber); err != nil {
+		from, err := types.Sender(signer, tx)
+		if err != nil {
 			continue
 		}
-		from := tx.ValidatedSender()
 		statedb.Exist(from)
-		if tx.IsFeeDelegatedTransaction() {
-			if _, err := tx.ValidateFeePayer(signer, statedb, blockNumber); err == nil {
-				statedb.Exist(tx.ValidatedFeePayer())
-			}
+		if feePayer, err := types.SenderFeePayer(signer, tx); err == nil && feePayer != from {
+			statedb.Exist(feePayer)
 		}
 		// EIP-7702: sender may carry delegated code; warm its code + storage too.
 		if statedb.GetCodeHash(from) != types.EmptyCodeHash {

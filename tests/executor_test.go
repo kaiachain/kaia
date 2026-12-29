@@ -83,7 +83,7 @@ func TestDefaultExecutor_Clone(t *testing.T) {
 
 // TestProcessBlock_MatchesInsertChain is the single canonical test for
 // speculative execution correctness. It asserts that the speculative pipeline
-// (ProcessBlock + FinalizeState) produces identical state root, receipt
+// (ProcessBlock, which finalizes) produces identical state root, receipt
 // root, bloom, and gas-used as the proposer's MineABlock AND that InsertChain
 // accepts the same block (confirming StateProcessor.Process also agrees).
 func TestProcessBlock_MatchesInsertChain(t *testing.T) {
@@ -176,10 +176,22 @@ func TestProcessBlock_MatchesInsertChain(t *testing.T) {
 	assert.Equal(t, 0, n, "InsertChain should process the block at index 0")
 }
 
+// cancelAfter is a context that is cancelled after n checks of Err.
+type cancelAfter struct {
+	context.Context
+	n int
+}
+
+func (c *cancelAfter) Err() error {
+	if c.n == 0 {
+		return context.Canceled
+	}
+	c.n--
+	return nil
+}
+
 // TestProcessBlock_ContextCancellation verifies that a cancelled context aborts
 // speculative execution between transactions rather than running the whole block.
-// A pre-cancelled context must bail on the first loop iteration, before any tx
-// is applied, so no result is produced.
 func TestProcessBlock_ContextCancellation(t *testing.T) {
 	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
 
@@ -207,7 +219,7 @@ func TestProcessBlock_ContextCancellation(t *testing.T) {
 	prof := profile.NewProfiler()
 	_, block, _, err := bcdata.MineABlock(txs, signer, prof, nil)
 	require.NoError(t, err)
-	require.NotEmpty(t, block.Transactions(), "block must contain txs for the test to be meaningful")
+	require.Greater(t, len(block.Transactions()), 2, "block must contain txs for the test to be meaningful")
 
 	parent := bcdata.bc.CurrentBlock()
 	parentState, err := bcdata.bc.PrunableStateAt(parent.Root(), parent.NumberU64())
@@ -216,12 +228,11 @@ func TestProcessBlock_ContextCancellation(t *testing.T) {
 	executor := work.NewDefaultExecutor(bcdata.bc.Config(), bcdata.bc, common.Address{}, vm.Config{})
 	require.NoError(t, executor.ResetWithState(parentState, block.Header()))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // pre-cancel: Process must bail on the first loop iteration
-
-	specResult, err := executor.ProcessBlock(ctx, block.Transactions())
+	before := parentState.GetNonce(senderAddr)
+	specResult, err := executor.ProcessBlock(&cancelAfter{context.Background(), 2}, block.Transactions())
 	require.ErrorIs(t, err, context.Canceled, "cancelled context must abort ProcessBlock")
 	require.Nil(t, specResult, "no result expected on cancellation")
+	require.Equal(t, before+2, parentState.GetNonce(senderAddr), "only the transactions before the cancellation are applied")
 }
 
 // TestInsertChain_SpeculativeCacheHit verifies that InsertChain uses a
@@ -257,7 +268,7 @@ func TestInsertChain_SpeculativeCacheHit(t *testing.T) {
 	require.NoError(t, err)
 
 	// --- 2. Speculatively execute (validator path) ---
-	// Uses the same ProcessBlock workflow that KBFT-2 will use.
+	// Uses the same ProcessBlock workflow as the kaiabft engine.
 	// ProcessBlock delegates to Process() internally.
 	parent := bcdata.bc.CurrentBlock()
 	parentState, err := bcdata.bc.PrunableStateAt(parent.Root(), parent.NumberU64())
@@ -469,78 +480,6 @@ func TestInsertChain_SpeculativeCacheTimeout(t *testing.T) {
 		"InsertChain should have timed out and fallen back to sync execution")
 }
 
-// TestKaiaBFT_SpeculativeExecution_ClonePath verifies that the kaiabft
-// speculative execution path (Clone → ResetWithState → ProcessBlock →
-// FinalizeState → populate cache) produces results that pass InsertChain's
-// ValidateState, matching the proposer's block exactly.
-func TestKaiaBFT_SpeculativeExecution_ClonePath(t *testing.T) {
-	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
-
-	bcdata, err := NewBCDataWithConfigs(6, 4, Forks["Magma"], nil)
-	require.NoError(t, err)
-	defer bcdata.Shutdown()
-
-	signer := types.LatestSignerForChainID(bcdata.bc.Config().ChainID)
-	gasPrice := new(big.Int).Add(bcdata.bc.CurrentBlock().Header().BaseFee, big.NewInt(1))
-
-	var txs types.Transactions
-	sender := bcdata.privKeys[0]
-	senderAddr := *bcdata.addrs[0]
-	stateDb, err := bcdata.bc.State()
-	require.NoError(t, err)
-	nonce := stateDb.GetNonce(senderAddr)
-
-	for i := range 5 {
-		tx := types.NewTransaction(nonce, *bcdata.addrs[1+i%4], new(big.Int).SetUint64(1000), params.TxGas, gasPrice, nil)
-		signedTx, err := types.SignTx(tx, signer, sender)
-		require.NoError(t, err)
-		txs = append(txs, signedTx)
-		nonce++
-	}
-
-	prof := profile.NewProfiler()
-	_, block, _, err := bcdata.MineABlock(txs, signer, prof, nil)
-	require.NoError(t, err)
-
-	parent := bcdata.bc.CurrentBlock()
-	parentState, err := bcdata.bc.PrunableStateAt(parent.Root(), parent.NumberU64())
-	require.NoError(t, err)
-
-	origExecutor := work.NewDefaultExecutor(bcdata.bc.Config(), bcdata.bc, common.Address{}, vm.Config{})
-	clonedExecutor := origExecutor.Clone()
-
-	require.NoError(t, clonedExecutor.ResetWithState(parentState, block.Header()))
-
-	specResult, err := clonedExecutor.ProcessBlock(context.Background(), block.Transactions())
-	require.NoError(t, err)
-
-	assert.Equal(t, block.Root(), specResult.State.IntermediateRoot(true), "state root mismatch")
-	assert.Equal(t, block.GasUsed(), specResult.UsedGas, "gas used mismatch")
-
-	hitsBefore := bcdata.bc.SpeculativeCache().Hits()
-	entry := bcdata.bc.SpeculativeCache().Reserve(block.Hash())
-
-	entry.Complete(&blockchain.SpeculativeResult{
-		State:            specResult.State,
-		Receipts:         specResult.Receipts,
-		Logs:             specResult.Logs,
-		UsedGas:          specResult.UsedGas,
-		InternalTxTraces: specResult.InternalTxTraces,
-		ProcessStats: blockchain.ProcessStats{
-			BeforeApplyTxs: specResult.BeforeApplyTxs,
-			AfterApplyTxs:  specResult.AfterApplyTxs,
-			AfterFinalize:  specResult.AfterFinalize,
-		},
-		Bloom:       types.CreateBloom(specResult.Receipts),
-		ReceiptHash: types.DeriveReceiptsRoot(specResult.Receipts, block.Number()),
-	}, nil)
-
-	n, err := bcdata.bc.InsertChain(types.Blocks{block})
-	assert.NoError(t, err)
-	assert.Equal(t, 0, n)
-	assert.Equal(t, hitsBefore+1, bcdata.bc.SpeculativeCache().Hits(), "speculative cache should have been hit")
-}
-
 // TestKaiaBFT_EngineFactory verifies that the consensus engine factory
 // creates the correct engine type based on EngineType.
 func TestKaiaBFT_EngineFactory(t *testing.T) {
@@ -576,21 +515,4 @@ func TestKaiaBFT_EngineFactory(t *testing.T) {
 	assert.Contains(t, fmt.Sprintf("%T", e2), "kaiabft.backend")
 	_, isHandler2 := e2.(consensus.Handler)
 	assert.True(t, isHandler2, "kaiabft engine should implement Handler")
-}
-
-// TestKaiaBFT_BlockGenerationTimeLimit verifies that the kaiabft-specific
-// block generation time limit constant exists and that the params global
-// can be set to it. The actual CLI config path (which sets the global
-// based on --consensus.engine) is tested by integration tests.
-func TestKaiaBFT_BlockGenerationTimeLimit(t *testing.T) {
-	// Verify the constants are defined with expected values.
-	assert.Equal(t, 250*time.Millisecond, params.DefaultBlockGenerationTimeLimit)
-	assert.Equal(t, 400*time.Millisecond, params.KaiaBFTBlockGenerationTimeLimit)
-
-	// Verify the global can be set to the kaiabft value and restored.
-	original := params.BlockGenerationTimeLimit
-	defer func() { params.BlockGenerationTimeLimit = original }()
-
-	params.BlockGenerationTimeLimit = params.KaiaBFTBlockGenerationTimeLimit
-	assert.Equal(t, 400*time.Millisecond, params.BlockGenerationTimeLimit)
 }

@@ -25,11 +25,13 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/kaiachain/kaia/common"
+	"github.com/kaiachain/kaia/consensus"
 	"github.com/kaiachain/kaia/consensus/bft"
 	"github.com/kaiachain/kaia/consensus/istanbul"
 	gov_mock "github.com/kaiachain/kaia/kaiax/gov/mock"
 	"github.com/kaiachain/kaia/kaiax/valset"
 	valset_mock "github.com/kaiachain/kaia/kaiax/valset/mock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -189,7 +191,8 @@ func TestNewRoundProposesPendingRequest(t *testing.T) {
 			newSequence := b.SubscribeNewSequence()
 			defer newSequence.Unsubscribe()
 			go func() {
-				for range newSequence.Chan() {
+				for ev := range newSequence.Chan() {
+					assert.True(t, ev.Data.(consensus.NewSequenceEvent).IsProposer)
 					builds <- struct{}{}
 				}
 			}()
