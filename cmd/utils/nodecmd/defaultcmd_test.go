@@ -7,8 +7,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kaiachain/kaia/cmd/utils"
+	"github.com/kaiachain/kaia/params"
 	"github.com/urfave/cli/v2"
 )
 
@@ -72,6 +74,41 @@ func TestDefaultCmd_MakeFullNode(t *testing.T) {
 	}
 	if got := registeredConstructorCount(t, stack, "serviceFuncs"); got != 0 {
 		t.Fatalf("unexpected number of sub services: got %d want 0", got)
+	}
+}
+
+func TestConsensusEngineTimeLimit(t *testing.T) {
+	original := params.BlockGenerationTimeLimit
+	t.Cleanup(func() { params.BlockGenerationTimeLimit = original })
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		engine string
+		limit  time.Duration
+	}{
+		{"default", nil, "istanbul", 250 * time.Millisecond},
+		{"istanbul", []string{"--consensus.engine", "istanbul"}, "istanbul", 250 * time.Millisecond},
+		{"kaiabft", []string{"--consensus.engine", "kaiabft"}, "kaiabft", 400 * time.Millisecond},
+		{"override", []string{"--consensus.engine", "kaiabft", "--block-generation-time-limit", "300ms"}, "kaiabft", 300 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params.BlockGenerationTimeLimit = params.DefaultBlockGenerationTimeLimit
+			args := append([]string{"--datadir", t.TempDir()}, tc.args...)
+			ctx := newNodecmdContext(t, args...)
+			stack, cfg := utils.MakeConfigNode(ctx)
+			stopNodeOnCleanup(t, stack)
+			if cfg.CN.ConsensusEngine != tc.engine || params.BlockGenerationTimeLimit != tc.limit {
+				t.Fatalf("engine %q, limit %v; want %q, %v", cfg.CN.ConsensusEngine, params.BlockGenerationTimeLimit, tc.engine, tc.limit)
+			}
+		})
+	}
+}
+
+func TestUnknownConsensusEngine(t *testing.T) {
+	for _, name := range []string{"KaiaBFT", ""} {
+		kaia := runKaia(t, "kaia-test-flag", "--consensus.engine", name)
+		kaia.ExpectRegexp(`unknown consensus engine.*\n`)
+		kaia.ExpectExit()
 	}
 }
 

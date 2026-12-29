@@ -23,6 +23,7 @@
 package cn
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -242,6 +243,8 @@ func New(ctx *node.ServiceContext, config *Config) (*CN, error) {
 	chainConfig.SetDefaults()
 	// latest values will be applied to chainConfig after NewMixedEngine call
 	logger.Info("Initialised chain configuration", "config", chainConfig)
+	logger.Info("Selected consensus engine", "engine", cmp.Or(config.ConsensusEngine, string(engine.Istanbul)),
+		"blockGenerationTimeLimit", params.BlockGenerationTimeLimit)
 
 	var (
 		mGov     = gov_impl.NewGovModule()

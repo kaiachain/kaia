@@ -51,7 +51,7 @@ experimental:
   opcode-computation-cost-limit: 100000000
   # will be added again after bugfix
   # block-generation-interval: 1
-  block-generation-time-limit: 250ms
+  # block-generation-time-limit: 250ms
 
 account-update:
   unlock: ""

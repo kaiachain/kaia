@@ -159,8 +159,7 @@ type Engine interface {
 
 	PurgeCache()
 
-	// SubscribeNewSequence subscribes to new sequence events.
-	// Returns nil for non-Istanbul engines.
+	// SubscribeNewSequence subscribes to NewSequenceEvent.
 	SubscribeNewSequence() *event.TypeMuxSubscription
 }
 

@@ -30,7 +30,7 @@ type api struct {
 }
 
 func (a *api) GetValidators(number *rpc.BlockNumber) ([]common.Address, error) {
-	num, err := resolveRpcNumber(a.chain, number, true)
+	num, err := resolveRpcNumber(a.chain, number)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +41,7 @@ func (a *api) GetValidators(number *rpc.BlockNumber) ([]common.Address, error) {
 }
 
 func (a *api) GetDemotedValidators(number *rpc.BlockNumber) ([]common.Address, error) {
-	num, err := resolveRpcNumber(a.chain, number, true)
+	num, err := resolveRpcNumber(a.chain, number)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +73,7 @@ func (a *api) GetTimeout() uint64 {
 	return a.backend.timeout
 }
 
-func resolveRpcNumber(chain consensus.ChainReader, number *rpc.BlockNumber, allowPending bool) (uint64, error) {
+func resolveRpcNumber(chain consensus.ChainReader, number *rpc.BlockNumber) (uint64, error) {
 	headNum := chain.CurrentHeader().Number.Uint64()
 	var num uint64
 	if number == nil || *number == rpc.LatestBlockNumber {
@@ -85,8 +85,6 @@ func resolveRpcNumber(chain consensus.ChainReader, number *rpc.BlockNumber, allo
 	}
 
 	if num > headNum+1 {
-		return 0, consensus.ErrUnknownBlock
-	} else if num == headNum+1 && !allowPending {
 		return 0, consensus.ErrUnknownBlock
 	}
 	return num, nil

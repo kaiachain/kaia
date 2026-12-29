@@ -172,7 +172,7 @@ type worker struct {
 
 	// finalizeCh receives finalized block results for DB write and broadcast.
 	finalizeCh <-chan *consensus.ExecutionResult
-	// newSequenceSub receives new-sequence signals and lazy round-change build requests.
+	// newSequenceSub receives the requests of the engine to build a block.
 	newSequenceSub *event.TypeMuxSubscription
 	// Pending work context for async execution
 	pendingWork      *Task
@@ -325,8 +325,7 @@ func (self *worker) update() {
 
 		// Handle new sequence event from consensus - start mining next block
 		case ev := <-self.newSequenceSub.Chan():
-			// Only the proposer builds a block (non-proposers rely on speculative
-			// execution of the received proposal).
+			// Only the proposer builds a block.
 			if req, ok := ev.Data.(consensus.NewSequenceEvent); ok && !req.IsProposer {
 				continue
 			}
@@ -419,9 +418,7 @@ func (self *worker) commitNewWork() {
 	}
 
 	// Wait for the ideal block time to keep block intervals consistent and the
-	// header timestamp valid. After a round change this is a no-op in practice
-	// (the round-change timeout already exceeds the block interval), matching
-	// istanbul's behavior of always proposing a normally-timed block.
+	// header timestamp valid.
 	if !self.waitForIdealBlockTime(parent) {
 		return
 	}
@@ -505,11 +502,15 @@ func (self *worker) commitNewWork() {
 		return
 	}
 
-	// Store pending work context and submit to consensus
+	// Submit to consensus and store the pending work context. The same channel means
+	// that the engine goes on with its previous build, so the context of that one stays.
+	finalizeCh := self.engine.SubmitTransactions(txs, self.current.state, self.current.header, self.mux)
+	if finalizeCh != nil && finalizeCh == self.finalizeCh {
+		return
+	}
+	self.finalizeCh = finalizeCh
 	self.pendingWork = self.current
 	self.pendingWorkStart = tstart
-
-	self.finalizeCh = self.engine.SubmitTransactions(txs, self.current.state, self.current.header, self.mux)
 
 	// Results will be handled in update() loop:
 	// - finalizeCh -> handleFinalizedBlock() for DB write and broadcast

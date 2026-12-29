@@ -37,10 +37,8 @@ import (
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/storage/database"
 	"github.com/kaiachain/kaia/work/mocks"
+	"github.com/stretchr/testify/require"
 )
-
-// newSequenceEvent stands in for istanbul.NewSequenceEvent.
-type newSequenceEvent struct{}
 
 type testBackend struct {
 	chain  BlockChain
@@ -82,7 +80,7 @@ func newTestWorker(t *testing.T, ctrl *gomock.Controller, engine consensus.Engin
 		chainSideCh:    make(chan blockchain.ChainSideEvent, chainSideChanSize),
 		exitCh:         make(chan struct{}),
 		finalizeCh:     finalizeCh,
-		newSequenceSub: mux.Subscribe(newSequenceEvent{}),
+		newSequenceSub: mux.Subscribe(consensus.NewSequenceEvent{IsProposer: true}),
 	}
 	w.txsSub = txsFeed.Subscribe(w.txsCh)
 	w.chainHeadSub = headFeed.Subscribe(w.chainHeadCh)
@@ -124,7 +122,7 @@ func TestWorkerStartStopWithPendingResult(t *testing.T) {
 			// Like the engine: a Seal left from before the stop returns nil, then a new sequence waits for the update loop.
 			tc.expect(engine, func() error {
 				finalizeCh <- nil
-				return mux.Post(newSequenceEvent{})
+				return mux.Post(consensus.NewSequenceEvent{IsProposer: true})
 			})
 			done := make(chan struct{})
 			go func() {
@@ -142,7 +140,7 @@ func TestWorkerStartStopWithPendingResult(t *testing.T) {
 				t.Fatal("update loop didn't take the new sequence")
 			}
 			// The loop outlives a stop, so that the worker can start again.
-			mux.Post(newSequenceEvent{})
+			mux.Post(consensus.NewSequenceEvent{IsProposer: true})
 			select {
 			case <-taken:
 			case <-time.After(time.Second):
@@ -150,6 +148,32 @@ func TestWorkerStartStopWithPendingResult(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Tests that the worker builds a block only when this node is the proposer.
+func TestWorkerSkipsSequenceOfOtherProposer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		engine := consensusmocks.NewMockEngine(ctrl)
+		engine.EXPECT().Stop().Return(nil)
+		mux := new(event.TypeMux)
+		w, taken := newTestWorker(t, ctrl, engine, nil, mux, 0, nil)
+		defer w.close()
+		for _, isProposer := range []bool{false, true, false} {
+			mux.Post(consensus.NewSequenceEvent{IsProposer: isProposer})
+			synctest.Wait()
+			select {
+			case <-taken:
+				if !isProposer {
+					t.Fatal("a node that is not the proposer builds a block")
+				}
+			default:
+				if isProposer {
+					t.Fatal("the proposer builds no block")
+				}
+			}
+		}
+	})
 }
 
 // Tests that close returns only after a running commitNewWork has returned, and that the worker builds no block afterwards.
@@ -178,7 +202,7 @@ func TestWorkerClose(t *testing.T) {
 				w, taken := newTestWorker(t, ctrl, engine, nil, mux, tc.parentTime, gate)
 
 				if tc.newSequence {
-					mux.Post(newSequenceEvent{})
+					mux.Post(consensus.NewSequenceEvent{IsProposer: true})
 					synctest.Wait() // commitNewWork is at the wait, or in Pending
 				}
 				closed := make(chan struct{})
@@ -207,7 +231,7 @@ func TestWorkerClose(t *testing.T) {
 				}
 
 				// A closed worker takes no new sequence and doesn't start the engine again.
-				mux.Post(newSequenceEvent{})
+				mux.Post(consensus.NewSequenceEvent{IsProposer: true})
 				w.start()
 				synctest.Wait()
 				select {
@@ -218,6 +242,17 @@ func TestWorkerClose(t *testing.T) {
 			})
 		})
 	}
+}
+
+type headRecordingEngine struct {
+	consensus.Engine
+	consensus.Handler
+	heads chan struct{}
+}
+
+func (e *headRecordingEngine) NewChainHead() error {
+	e.heads <- struct{}{}
+	return nil
 }
 
 // Tests that the update loop doesn't deadlock posting its own ChainHeadEvent when chainHeadCh is full.
@@ -232,7 +267,12 @@ func TestWorkerPostOwnChainHeadWithFullChannel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			engine := consensusmocks.NewMockEngine(ctrl)
+			// The worker forwards the queued heads, its own mined head and the next import.
+			wantHeads := tc.queued + 2
+			engine := &headRecordingEngine{
+				Engine: consensusmocks.NewMockEngine(ctrl),
+				heads:  make(chan struct{}, wantHeads),
+			}
 			chain := mocks.NewMockBlockChain(ctrl)
 			var txsFeed, headFeed, sideFeed event.Feed
 
@@ -268,7 +308,7 @@ func TestWorkerPostOwnChainHeadWithFullChannel(t *testing.T) {
 				chainHeadCh:    make(chan blockchain.ChainHeadEvent, chainHeadChanSize),
 				chainSideCh:    make(chan blockchain.ChainSideEvent, chainSideChanSize),
 				finalizeCh:     finalizeCh,
-				newSequenceSub: mux.Subscribe(newSequenceEvent{}),
+				newSequenceSub: mux.Subscribe(consensus.NewSequenceEvent{IsProposer: true}),
 				pendingWork:    &Task{state: statedb, header: header},
 			}
 			w.txsSub = txsFeed.Subscribe(w.txsCh)
@@ -300,6 +340,14 @@ func TestWorkerPostOwnChainHeadWithFullChannel(t *testing.T) {
 			case <-posted:
 			case <-time.After(time.Second):
 				t.Fatal("mined block's chain events weren't posted")
+			}
+			deadline := time.After(3 * time.Second)
+			for i := 0; i < wantHeads; i++ {
+				select {
+				case <-engine.heads:
+				case <-deadline:
+					t.Fatalf("consensus received %d of %d head notifications", i, wantHeads)
+				}
 			}
 		})
 	}
@@ -351,4 +399,47 @@ func TestCommitNewWorkQualifiedOnly(t *testing.T) {
 			w.commitNewWork()
 		})
 	}
+}
+
+type fakeProcessor struct{ blockchain.Processor }
+
+func (fakeProcessor) InitializeState(*types.Header, *state.StateDB) error { return nil }
+
+// Tests that the pending work belongs to the build whose result the worker waits for, when
+// the engine goes on with a build instead of starting a new one.
+func TestCommitNewWorkDuringBuild(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	parent := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(0), Time: big.NewInt(0)})
+	statedb, err := state.New(common.Hash{}, state.NewDatabase(database.NewMemoryDBManager()), nil, nil)
+	require.NoError(t, err)
+
+	chain := mocks.NewMockBlockChain(ctrl)
+	chain.EXPECT().CurrentBlock().Return(parent).AnyTimes()
+	chain.EXPECT().Validator().Return(&fakeValidator{}).AnyTimes()
+	chain.EXPECT().PrepareHeader(gomock.Any()).DoAndReturn(func(header *types.Header) error {
+		header.BlockScore = common.Big1
+		return nil
+	}).AnyTimes()
+	chain.EXPECT().StateAt(gomock.Any()).Return(statedb, nil).AnyTimes()
+	chain.EXPECT().Processor().Return(fakeProcessor{}).AnyTimes()
+	txPool := mocks.NewMockTxPool(ctrl)
+	txPool.EXPECT().Pending().Return(nil, nil).AnyTimes()
+
+	first, second := make(chan *consensus.ExecutionResult), make(chan *consensus.ExecutionResult)
+	engine := consensusmocks.NewMockEngine(ctrl)
+	gomock.InOrder(
+		engine.EXPECT().SubmitTransactions(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(first).Times(2),
+		engine.EXPECT().SubmitTransactions(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(second),
+	)
+	w := &worker{config: &params.ChainConfig{}, engine: engine, backend: &testBackend{chain: chain, txPool: txPool}, chain: chain}
+
+	w.commitNewWork()
+	work, start := w.pendingWork, w.pendingWorkStart
+	require.NotNil(t, work)
+	w.commitNewWork()
+	require.Same(t, work, w.pendingWork)
+	require.Equal(t, start, w.pendingWorkStart)
+	w.commitNewWork()
+	require.NotSame(t, work, w.pendingWork)
+	require.NotEqual(t, start, w.pendingWorkStart)
 }

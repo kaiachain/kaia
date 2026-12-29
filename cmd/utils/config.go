@@ -43,6 +43,7 @@ import (
 	"github.com/kaiachain/kaia/blockchain"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/common/fdlimit"
+	"github.com/kaiachain/kaia/consensus/engine"
 	"github.com/kaiachain/kaia/crypto"
 	"github.com/kaiachain/kaia/crypto/bls"
 	"github.com/kaiachain/kaia/datasync/chaindatafetcher"
@@ -601,6 +602,13 @@ func (kCfg *KaiaConfig) SetKaiaConfig(ctx *cli.Context, stack *node.Node) {
 	setTxPool(ctx, &cfg.TxPool)
 
 	cfg.ConsensusEngine = ctx.String(ConsensusEngineFlag.Name)
+	switch engine.EngineType(cfg.ConsensusEngine) {
+	case engine.Istanbul, engine.KaiaBFT:
+	default:
+		if ctx.IsSet(ConsensusEngineFlag.Name) { // only kcn has this option
+			log.Fatalf("Option %q: unknown consensus engine %q", ConsensusEngineFlag.Name, cfg.ConsensusEngine)
+		}
+	}
 
 	if ctx.IsSet(SyncModeFlag.Name) {
 		cfg.SyncMode = *GlobalTextMarshaler(ctx, SyncModeFlag.Name).(*downloader.SyncMode)
@@ -787,7 +795,7 @@ func (kCfg *KaiaConfig) SetKaiaConfig(ctx *cli.Context, stack *node.Node) {
 	}
 	if ctx.IsSet(BlockGenerationTimeLimitFlag.Name) {
 		params.BlockGenerationTimeLimit = ctx.Duration(BlockGenerationTimeLimitFlag.Name)
-	} else if cfg.ConsensusEngine == "kaiabft" {
+	} else if engine.EngineType(cfg.ConsensusEngine) == engine.KaiaBFT {
 		params.BlockGenerationTimeLimit = params.KaiaBFTBlockGenerationTimeLimit
 	}
 	if ctx.IsSet(OpcodeComputationCostLimitFlag.Name) {

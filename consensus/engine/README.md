@@ -47,7 +47,7 @@ If a future hardfork requires changing the live consensus runtime, this is the l
 - `PurgeCache()`
   - Clears engine-specific transient caches when needed.
 - `SubscribeNewSequence()`
-  - Subscribes to notifications that a new consensus sequence has started.
+  - Subscribes to `consensus.NewSequenceEvent`, which asks the worker to build a block.
 
 ### `consensus.Sealer`
 

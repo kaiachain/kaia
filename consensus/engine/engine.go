@@ -32,13 +32,17 @@ func NewEngine(opts *Opts) consensus.Engine {
 		panic("NewEngine receives invalid opts")
 	}
 
-	if opts.EngineType == KaiaBFT {
+	switch opts.EngineType {
+	case "", Istanbul:
+	case KaiaBFT:
 		return kaiabft.New(&kaiabft.Opts{
 			Timeout:    istanbul.DefaultConfig.Timeout, // as istanbul, so that both leave a round together
 			PrivateKey: opts.PrivateKey,
 			NodeType:   opts.NodeType,
 			Sealer:     istanbul.NewSealerImpl(opts.PrivateKey),
 		})
+	default:
+		panic("NewEngine receives an unknown engine type: " + string(opts.EngineType))
 	}
 
 	return istanbulBackend.New(&istanbulBackend.BackendOpts{

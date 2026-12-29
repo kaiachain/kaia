@@ -53,6 +53,7 @@ type blockchainTestContext struct {
 	accounts       []*bind.TransactOpts // accounts[0:numNodes] are node keys
 	config         *params.ChainConfig
 	genesis        *blockchain.Genesis
+	engineTypes    []string
 	blockPeriod    *uint64
 	oldBlockPeriod int64
 	hasBlockPeriod bool
@@ -72,6 +73,7 @@ type blockchainTestOverrides struct {
 	numAccounts int                     // default: numNodes
 	config      *params.ChainConfig     // default: blockchainTestChainConfig
 	alloc       blockchain.GenesisAlloc // default: 10_000_000 KAIA for each account
+	engineTypes []string                // consensus engine of each node; default: istanbul
 	blockPeriod *uint64                 // default: nil (use CN default)
 }
 
@@ -121,6 +123,7 @@ func newBlockchainTestContext(overrides *blockchainTestOverrides) (*blockchainTe
 
 	ctx := &blockchainTestContext{
 		numNodes:    overrides.numNodes,
+		engineTypes: overrides.engineTypes,
 		blockPeriod: overrides.blockPeriod,
 	}
 	if ctx.blockPeriod != nil {
@@ -249,6 +252,9 @@ func (ctx *blockchainTestContext) setNode(nodeIndex int) (err error) {
 	cnConf.SingleDB = false       // identical to regular CN
 	cnConf.NumStateTrieShards = 4 // identical to regular CN
 	cnConf.NoPruning = true       // archive mode
+	if ctx.engineTypes != nil {
+		cnConf.ConsensusEngine = ctx.engineTypes[nodeIndex]
+	}
 	err = tn.node.Register(func(ctx *node.ServiceContext) (node.Service, error) {
 		return cn.New(ctx, cnConf)
 	})
