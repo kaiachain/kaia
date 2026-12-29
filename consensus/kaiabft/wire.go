@@ -17,6 +17,7 @@
 package kaiabft
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -26,8 +27,11 @@ import (
 )
 
 // wireMessage is the form in which the state machine holds a message: PREPARE,
-// COMMIT and ROUND CHANGE all carry a Subject. The methods below convert it to
-// and from the shared fork-aware codec, which defines the bytes on the network.
+// COMMIT and ROUND CHANGE all carry a Subject. Prepared and Evidence carry what a
+// ROUND CHANGE adds to it after the Permissionless fork: the signed prepared claim
+// and the unsigned certificate that proves it. The methods below convert the
+// message to and from the shared fork-aware codec, which defines the bytes on the
+// network.
 type wireMessage struct {
 	Hash          common.Hash
 	Code          uint64
@@ -35,6 +39,8 @@ type wireMessage struct {
 	Address       common.Address
 	Signature     []byte
 	CommittedSeal []byte
+	Prepared      *bft.PreparedClaim
+	Evidence      []byte
 }
 
 // Decode unmarshals m.Msg into val.
@@ -46,24 +52,13 @@ func (m *wireMessage) String() string {
 	return fmt.Sprintf("{Code: %v, Address: %v}", m.Code, m.Address.String())
 }
 
-var errUnsupportedRecovery = errors.New("kaiabft: prepared-certificate recovery is not implemented")
-
-// checkRound refuses a round above zero after the Permissionless fork. Such a
-// round needs a justification from prepared certificates, which the state machine
-// can neither build nor check.
-func checkRound(n *bft.Message, fork func(uint64) bool) error {
-	view, err := n.GetView()
-	if err != nil {
-		return err
-	}
-	if fork(view.Sequence.Uint64()) && view.Round.Sign() > 0 {
-		return errUnsupportedRecovery
-	}
-	return nil
-}
+// errNonCanonicalMessage refuses a message that the conversion does not reproduce
+// byte for byte. The signed payload is encoded again from a wireMessage whenever a
+// message is relayed or embedded in a certificate.
+var errNonCanonicalMessage = errors.New("kaiabft: message is not in canonical form")
 
 func (m *wireMessage) normalized() (*bft.Message, error) {
-	n := &bft.Message{PrevHash: m.Hash, Code: m.Code, Msg: m.Msg, Address: m.Address, Signature: m.Signature}
+	n := &bft.Message{PrevHash: m.Hash, Code: m.Code, Msg: m.Msg, Address: m.Address, Signature: m.Signature, Evidence: m.Evidence}
 	if m.Code == bft.MsgPreprepare {
 		return n, nil
 	}
@@ -78,7 +73,7 @@ func (m *wireMessage) normalized() (*bft.Message, error) {
 	case bft.MsgCommit:
 		value = &bft.Commit{View: s.View, Digest: s.Digest, CommittedSeal: m.CommittedSeal}
 	case bft.MsgRoundChange:
-		value = &bft.RoundChange{View: s.View}
+		value = &bft.RoundChange{View: s.View, Prepared: m.Prepared}
 	default:
 		return nil, bft.ErrInvalidMessage
 	}
@@ -87,19 +82,21 @@ func (m *wireMessage) normalized() (*bft.Message, error) {
 	return n, err
 }
 
+// withoutEvidence returns a shallow copy without the unsigned Evidence.
+func (m *wireMessage) withoutEvidence() *wireMessage {
+	stripped := *m
+	stripped.Evidence = nil
+	return &stripped
+}
+
 func (m *wireMessage) fromNormalized(n *bft.Message) error {
 	*m = wireMessage{Hash: n.PrevHash, Code: n.Code, Msg: n.Msg, Address: n.Address, Signature: n.Signature}
 	var s bft.Subject
 	s.PrevHash = n.PrevHash
 	switch n.Code {
 	case bft.MsgPreprepare:
-		var pp bft.Preprepare
-		if err := n.Decode(&pp); err != nil {
-			return err
-		}
-		if len(pp.RoundChangeCertificate) > 0 || len(pp.PreparedMessages) > 0 {
-			return errUnsupportedRecovery
-		}
+		// The payload, justification included, is kept as signed; the
+		// handler decodes it.
 		return nil
 	case bft.MsgPrepare:
 		var p bft.Prepare
@@ -118,10 +115,8 @@ func (m *wireMessage) fromNormalized(n *bft.Message) error {
 		if err := n.Decode(&r); err != nil {
 			return err
 		}
-		if r.Prepared != nil || n.Evidence != nil {
-			return errUnsupportedRecovery
-		}
 		s.View = r.View
+		m.Prepared, m.Evidence = r.Prepared, n.Evidence
 	default:
 		return bft.ErrInvalidMessage
 	}
@@ -135,18 +130,29 @@ func (m *wireMessage) FromPayloadForFork(data []byte, fork func(uint64) bool, va
 	if err := n.FromPayloadForFork(data, fork, validate); err != nil {
 		return err
 	}
-	if err := checkRound(&n, fork); err != nil {
+	if err := m.fromNormalized(&n); err != nil {
 		return err
 	}
-	return m.fromNormalized(&n)
+	if n.Code == bft.MsgPreprepare {
+		return nil
+	}
+	// rlp accepts a few alternative encodings of one value, such as an empty
+	// list for an absent prepared claim. A message in such a form would be
+	// relayed, or embedded in a certificate, with bytes its sender never
+	// signed, so it is refused here.
+	back, err := m.normalized()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(back.Msg, n.Msg) {
+		return errNonCanonicalMessage
+	}
+	return nil
 }
 
 func (m *wireMessage) PayloadForFork(fork func(uint64) bool) ([]byte, error) {
 	n, err := m.normalized()
 	if err != nil {
-		return nil, err
-	}
-	if err := checkRound(n, fork); err != nil {
 		return nil, err
 	}
 	return n.PayloadForFork(fork)
@@ -155,9 +161,6 @@ func (m *wireMessage) PayloadForFork(fork func(uint64) bool) ([]byte, error) {
 func (m *wireMessage) PayloadNoSigForFork(fork func(uint64) bool) ([]byte, error) {
 	n, err := m.normalized()
 	if err != nil {
-		return nil, err
-	}
-	if err := checkRound(n, fork); err != nil {
 		return nil, err
 	}
 	return n.PayloadNoSigForFork(fork)

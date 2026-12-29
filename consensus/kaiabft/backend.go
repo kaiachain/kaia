@@ -16,9 +16,8 @@
 
 // Package kaiabft implements a BFT consensus engine.
 //
-// The engine is not ready for use: after the Permissionless fork it refuses every
-// round above zero, because it does not implement recovery with prepared
-// certificates.
+// Its rules are those of istanbul/core, including the recovery with prepared
+// certificates in rounds above zero after the Permissionless fork (recovery.go).
 package kaiabft
 
 import (
@@ -88,7 +87,6 @@ func New(opts *Opts) consensus.Engine {
 		sealer:         opts.Sealer,
 		nodetype:       opts.NodeType,
 		eventMux:       new(event.TypeMux),
-		commitCh:       make(chan *types.Result, 1),
 		recentMessages: recentMessages,
 		knownMessages:  knownMessages,
 		chainInitCh:    make(chan struct{}),
@@ -96,6 +94,20 @@ func New(opts *Opts) consensus.Engine {
 	}
 	b.currentView.Store(&bft.View{Sequence: big.NewInt(0), Round: big.NewInt(0)})
 	return b
+}
+
+// run is the time between a Start and the next Stop.
+type run struct {
+	executor consensus.Executor
+}
+
+// build is one block build of SubmitTransactions.
+type build struct {
+	run    *run
+	parent common.Hash
+	block  *types.Block // set when the block is ready and its Seal waits
+	done   bool         // set when result has the outcome
+	result chan *consensus.ExecutionResult
 }
 
 // backend implements consensus.Engine and consensus.Handler.
@@ -107,7 +119,6 @@ type backend struct {
 	nodetype   common.ConnType
 
 	chain    consensus.ChainReader
-	executor consensus.Executor
 	eventMux *event.TypeMux
 
 	// Core state machine. The metrics outlive it: a restart creates a new
@@ -117,12 +128,17 @@ type backend struct {
 	coreStarted atomic.Bool
 	coreMu      sync.Mutex
 
-	// Seal synchronization
-	commitCh          chan *types.Result
-	proposedBlockHash common.Hash
+	// Block builds and the Seal, the call of seal that waits for the decision of its
+	// block. It ends when its block is decided or its height is over. It goes on when
+	// another block is decided: if that block cannot be stored, this node may still
+	// propose its own.
 	sealMu            sync.Mutex
-	sealSkippedNum    uint64 // block number that was committed before its Seal started (0 = none)
+	run               *run   // nil while the engine is stopped; a build of another run is ignored
+	building          *build // the running build
+	sealHeight        uint64 // the height being decided; a Seal below it is over
 	sealNum           uint64 // block number of the Seal waiting on commitCh
+	proposedBlockHash common.Hash
+	commitCh          chan *types.Block
 
 	// P2P message caching
 	broadcaster    consensus.Broadcaster
@@ -160,26 +176,27 @@ func (b *backend) Start(chain consensus.ChainReader, executor consensus.Executor
 		return errStartedEngine
 	}
 
-	// Clear previous seal state.
-	b.sealMu.Lock()
-	b.proposedBlockHash = common.Hash{}
-	b.sealSkippedNum = 0
-	if b.commitCh != nil {
-		close(b.commitCh)
-	}
-	b.commitCh = nil
-	b.sealMu.Unlock()
-
 	defer b.SignalPeerRegistrable()
 
-	b.chain = chain
-	b.executor = executor
+	// A restart passes the same chain. Do not write it again: ValidatePeerType and
+	// a build that is still running can read it at the same time.
+	if b.chain != chain {
+		b.chain = chain
+	}
 
+	// The machine asks for the first block before it returns from start.
+	b.setRun(&run{executor: executor})
 	b.startPrepreparedRelay()
+	previous := b.machine
 	b.machine = newMachine(b)
+	if previous != nil {
+		b.machine.proposedView = previous.proposedView
+	}
 	b.machine.start()
 
 	b.coreStarted.Store(true)
+	// NewChainHead ignores a block that is stored before this point.
+	go b.eventMux.Post(chainHeadEvent{})
 	return nil
 }
 
@@ -190,101 +207,127 @@ func (b *backend) Stop() error {
 	if !b.coreStarted.Load() {
 		return errStoppedEngine
 	}
-	b.sealMu.Lock()
-	if b.commitCh != nil {
-		close(b.commitCh)
-		b.commitCh = nil
-	}
-	b.sealMu.Unlock()
+	b.setRun(nil)
 	b.stopPrepreparedRelay()
 	b.machine.stop()
 	b.coreStarted.Store(false)
 	return nil
 }
 
+// SubmitTransactions builds a block from txs and returns the channel that gets it
+// once the network decides it, or nil if this node has nothing to store. It returns
+// no channel while the engine is stopped.
+//
+// The state machine can ask for a block again while the build for the same parent
+// is running. That build goes on, because the worker follows only the channel of its
+// last call. If its block is ready, the block is proposed again. If its block is
+// decided already, the worker gets the channel that still has it.
 func (b *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux) <-chan *consensus.ExecutionResult {
-	resultCh := make(chan *consensus.ExecutionResult, 1)
+	b.sealMu.Lock()
+	defer b.sealMu.Unlock()
+	if b.run == nil {
+		return nil
+	}
+	if cur := b.building; cur != nil && cur.run == b.run && cur.parent == header.ParentHash {
+		switch {
+		case cur.done:
+			if len(cur.result) > 0 {
+				return cur.result
+			}
+		case cur.block == nil:
+			return cur.result
+		case !b.hasBadProposal(cur.block.Hash()):
+			go b.eventMux.Post(requestEvent{run: cur.run, Proposal: cur.block})
+			return cur.result
+		}
+	}
+	bd := &build{run: b.run, parent: header.ParentHash, result: make(chan *consensus.ExecutionResult, 1)}
+	b.building = bd
 
 	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logger.Error("SubmitTransactions panic", "err", r)
-				resultCh <- nil
-			}
-		}()
-
-		validators, err := b.valsetModule.GetQualifiedValidators(header.Number.Uint64())
-		if err != nil {
-			resultCh <- nil
-			return
+		result := b.buildBlock(bd, txs, statedb, header, mux)
+		b.sealMu.Lock()
+		defer b.sealMu.Unlock()
+		bd.done = true
+		bd.result <- result
+		if result == nil && b.building == bd {
+			b.building = nil
 		}
-		// Only qualified validators produce a block. Others skip here instead
-		// of executing and then failing authorization at seal.
-		if !valset.NewAddressSet(validators).Contains(b.address) {
-			resultCh <- nil
-			return
-		}
-		if err := b.sealer.WriteValidators(header, validators); err != nil {
-			resultCh <- nil
-			return
-		}
+	}()
+	return bd.result
+}
 
-		// Two builds can overlap when a new height starts while the previous
-		// one is still executing. Each build uses its own executor, so that
-		// one cannot finalize with the state or the header of the other.
-		executor := b.executor.Clone()
-		if err := executor.ResetWithState(statedb, header); err != nil {
-			resultCh <- nil
-			return
+// buildBlock executes txs, seals the block and waits for the decision. It returns
+// nil if this node does not store the block itself.
+func (b *backend) buildBlock(bd *build, txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux) (result *consensus.ExecutionResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("SubmitTransactions panic", "err", r)
+			result = nil
 		}
-
-		executeStart := time.Now()
-		result, err := executor.Execute(txs, mux)
-		if err != nil {
-			resultCh <- nil
-			return
-		}
-		result.ExecuteTime = time.Since(executeStart)
-
-		finalizeStart := time.Now()
-		block, err := executor.FinalizeState(result)
-		if err != nil {
-			resultCh <- nil
-			return
-		}
-		result.FinalizeTime = time.Since(finalizeStart)
-		result.Block = block
-
-		// Log block preparation completion (all validators log this, before seal)
-		logger.Info("Prepared new block",
-			"number", result.Block.Number(),
-			"hash", result.Block.Hash(),
-			"txs", len(result.Txs),
-			"elapsed", common.PrettyDuration(result.ExecuteTime+result.FinalizeTime),
-			"executeTime", common.PrettyDuration(result.ExecuteTime),
-			"finalizeTime", common.PrettyDuration(result.FinalizeTime))
-
-		sealStart := time.Now()
-		sealedBlock, err := b.seal(block)
-		result.SealTime = time.Since(sealStart)
-
-		if err != nil {
-			logger.Error("Failed to seal block", "err", err, "sealTime", result.SealTime)
-			resultCh <- nil
-			return
-		}
-		if sealedBlock == nil {
-			logger.Debug("Seal skipped, not the proposer", "number", block.Number(), "sealTime", result.SealTime)
-			resultCh <- nil
-			return
-		}
-
-		logger.Info("Successfully sealed new block", "number", sealedBlock.Number(), "hash", sealedBlock.Hash(), "sealTime", result.SealTime)
-		result.Block = sealedBlock
-		resultCh <- result
 	}()
 
-	return resultCh
+	validators, err := b.valsetModule.GetQualifiedValidators(header.Number.Uint64())
+	if err != nil {
+		return nil
+	}
+	// Only qualified validators produce a block. Others skip here instead
+	// of executing and then failing authorization at seal.
+	if !valset.NewAddressSet(validators).Contains(b.address) {
+		return nil
+	}
+	if err := b.sealer.WriteValidators(header, validators); err != nil {
+		return nil
+	}
+
+	// Two builds can overlap when a new height starts while the previous
+	// one is still executing. Each build uses its own executor, so that
+	// one cannot finalize with the state or the header of the other.
+	executor := bd.run.executor.Clone()
+	if err := executor.ResetWithState(statedb, header); err != nil {
+		return nil
+	}
+
+	executeStart := time.Now()
+	result, err = executor.Execute(txs, mux)
+	if err != nil {
+		return nil
+	}
+	result.ExecuteTime = time.Since(executeStart)
+
+	finalizeStart := time.Now()
+	block, err := executor.FinalizeState(result)
+	if err != nil {
+		return nil
+	}
+	result.FinalizeTime = time.Since(finalizeStart)
+	result.Block = block
+
+	// Every qualified validator logs this, not only the proposer.
+	logger.Info("Prepared new block",
+		"number", result.Block.Number(),
+		"hash", result.Block.Hash(),
+		"txs", len(result.Txs),
+		"elapsed", common.PrettyDuration(result.ExecuteTime+result.FinalizeTime),
+		"executeTime", common.PrettyDuration(result.ExecuteTime),
+		"finalizeTime", common.PrettyDuration(result.FinalizeTime))
+
+	sealStart := time.Now()
+	sealedBlock, err := b.seal(bd, block)
+	result.SealTime = time.Since(sealStart)
+
+	if err != nil {
+		logger.Error("Failed to seal block", "err", err, "sealTime", result.SealTime)
+		return nil
+	}
+	if sealedBlock == nil {
+		logger.Debug("Seal ended without a block", "number", block.Number(), "sealTime", result.SealTime)
+		return nil
+	}
+
+	logger.Info("Successfully sealed new block", "number", sealedBlock.Number(), "hash", sealedBlock.Hash(), "sealTime", result.SealTime)
+	result.Block = sealedBlock
+	return result
 }
 
 func (b *backend) APIs(chain consensus.ChainReader) []rpc.API {
@@ -427,35 +470,20 @@ func (b *backend) SignalPeerRegistrable() {
 // Seal — triggers BFT consensus on a proposed block
 // ---------------------------------------------------------------------------
 
-func (b *backend) seal(block *types.Block) (*types.Block, error) {
-	header := block.Header()
-	number := header.Number.Uint64()
-
+func (b *backend) seal(bd *build, block *types.Block) (*types.Block, error) {
 	block, err := b.updateBlock(block)
 	if err != nil {
 		return nil, err
 	}
 
-	commitCh := b.initSealState(number, block.Hash())
+	commitCh := b.initSealState(bd, block)
 	if commitCh == nil {
 		return nil, nil
 	}
-	defer b.cleanupSealState(commitCh)
 
-	go b.eventMux.Post(requestEvent{Proposal: block})
+	go b.eventMux.Post(requestEvent{run: bd.run, Proposal: block})
 
-	for result := range commitCh {
-		if result == nil {
-			return nil, nil
-		}
-		header := block.Header()
-		b.sealer.WriteRound(header, result.Round)
-		block = block.WithSeal(header)
-		if block.Hash() == result.Block.Hash() {
-			return result.Block, nil
-		}
-	}
-	return nil, nil
+	return <-commitCh, nil // nil if the Seal has ended without a block
 }
 
 func (b *backend) updateBlock(block *types.Block) (*types.Block, error) {
@@ -486,40 +514,55 @@ func (b *backend) updateBlock(block *types.Block) (*types.Block, error) {
 	return block.WithSeal(header), nil
 }
 
-// initSealState returns the channel that a Seal waits on, or nil if the Seal
-// has nothing to wait for.
-func (b *backend) initSealState(number uint64, blockHash common.Hash) chan *types.Result {
+// setRun ends the Seal of the previous run and starts the given one.
+func (b *backend) setRun(r *run) {
 	b.sealMu.Lock()
 	defer b.sealMu.Unlock()
-	if b.sealSkippedNum == number {
-		b.sealSkippedNum = 0
+	b.run = r
+	b.sealHeight = 0
+	b.releaseSeal()
+}
+
+// initSealState returns the channel that a Seal waits on. It returns nil for a
+// build of an earlier run and for a block of a height that is over.
+func (b *backend) initSealState(bd *build, block *types.Block) chan *types.Block {
+	b.sealMu.Lock()
+	defer b.sealMu.Unlock()
+	number := block.NumberU64()
+	if bd.run != b.run || number < b.sealHeight {
 		return nil
 	}
-	if b.commitCh != nil {
-		// A Seal for an older block that starts late leaves the current one alone.
-		if number < b.sealNum {
-			return nil
-		}
-		// Release the previous Seal, which waits forever if this node never
-		// commits its block itself.
-		close(b.commitCh)
+	// The worker can be one height ahead of the state machine. A late Seal of the
+	// older block leaves the newer one alone.
+	if b.commitCh != nil && number < b.sealNum {
+		return nil
 	}
+	b.releaseSeal()
+	bd.block = block
 	b.sealNum = number
-	b.proposedBlockHash = blockHash
-	b.commitCh = make(chan *types.Result, 1)
+	b.proposedBlockHash = block.Hash()
+	b.commitCh = make(chan *types.Block, 1)
 	return b.commitCh
 }
 
-// cleanupSealState clears the state of the Seal that waited on commitCh, unless
-// a newer Seal has replaced it.
-func (b *backend) cleanupSealState(commitCh chan *types.Result) {
+// startSealHeight ends the Seal of a height below number.
+func (b *backend) startSealHeight(number uint64) {
 	b.sealMu.Lock()
 	defer b.sealMu.Unlock()
-	if b.commitCh != nil && b.commitCh != commitCh {
-		return
+	b.sealHeight = number
+	if b.sealNum < number {
+		b.releaseSeal()
 	}
-	b.proposedBlockHash = common.Hash{}
+}
+
+// releaseSeal detaches the waiting Seal, which gets no block unless commit has sent
+// it one. The caller holds sealMu.
+func (b *backend) releaseSeal() {
+	if b.commitCh != nil {
+		close(b.commitCh)
+	}
 	b.commitCh = nil
+	b.proposedBlockHash = common.Hash{}
 }
 
 // ---------------------------------------------------------------------------
@@ -540,11 +583,11 @@ func (b *backend) verify(proposal bft.Proposal) (time.Duration, error) {
 	// The block hash does not cover the committed seals. After the Permissionless
 	// fork istanbul refuses a proposal that already has some.
 	if b.isPermissionlessAt(block.NumberU64()) {
-		_, seals, err := b.sealer.RawSeals(block.Header())
+		sealed, err := proposalCarriesCommittedSeals(block.Header())
 		if err != nil {
 			return 0, err
 		}
-		if len(seals) != 0 {
+		if sealed {
 			return 0, consensus.ErrInvalidCommittedSeals
 		}
 	}
@@ -616,21 +659,12 @@ func (b *backend) commit(proposal bft.Proposal, seals [][]byte) error {
 	logger.Info("Committed", "number", proposal.Number().Uint64(), "hash", proposalHash, "address", b.address)
 
 	b.sealMu.Lock()
-	if b.proposedBlockHash == proposalHash {
-		if b.commitCh != nil {
-			b.commitCh <- &types.Result{Block: block, Round: round}
-		}
+	if b.commitCh != nil && b.proposedBlockHash == proposalHash {
+		// The worker stores the block with the state that it already has.
+		b.commitCh <- block
+		b.releaseSeal()
 		b.sealMu.Unlock()
 		return nil
-	}
-	// Release the waiting Seal. A Seal for this block that has not started yet
-	// returns at once.
-	number := proposal.Number().Uint64()
-	if b.commitCh != nil {
-		b.commitCh <- nil
-	}
-	if b.commitCh == nil || number > b.sealNum {
-		b.sealSkippedNum = number
 	}
 	b.sealMu.Unlock()
 
@@ -744,6 +778,7 @@ func (b *backend) committedSealPreimage(view *bft.View, digest common.Hash) []by
 // ---------------------------------------------------------------------------
 
 type requestEvent struct {
+	run      *run // the run that built the block
 	Proposal bft.Proposal
 }
 

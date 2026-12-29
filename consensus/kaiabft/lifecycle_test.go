@@ -19,6 +19,7 @@ package kaiabft
 import (
 	"math/big"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -27,6 +28,7 @@ import (
 	"github.com/kaiachain/kaia/consensus"
 	"github.com/kaiachain/kaia/consensus/bft"
 	"github.com/kaiachain/kaia/consensus/mocks"
+	gov_mock "github.com/kaiachain/kaia/kaiax/gov/mock"
 	valset_mock "github.com/kaiachain/kaia/kaiax/valset/mock"
 	"github.com/kaiachain/kaia/networks/p2p"
 	"github.com/kaiachain/kaia/rlp"
@@ -138,7 +140,7 @@ func TestSubmitTransactionsSkipsNonQualified(t *testing.T) {
 	mValset := valset_mock.NewMockValsetModule(ctrl)
 	mValset.EXPECT().GetQualifiedValidators(uint64(3)).Return([]common.Address{other}, nil)
 	b.valsetModule = mValset
-	b.executor = mocks.NewMockExecutor(ctrl) // no calls expected
+	b.run = &run{executor: mocks.NewMockExecutor(ctrl)} // no calls expected
 	b.currentView.Store(&bft.View{Sequence: big.NewInt(99), Round: big.NewInt(0)})
 
 	resultCh := b.SubmitTransactions(nil, nil, &types.Header{Number: big.NewInt(3)}, nil)
@@ -220,4 +222,36 @@ func TestHandleMsgAppliesBackpressureOutsideCoreMu(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("HandleMsg did not return after the event was consumed")
 	}
+}
+
+// NewChainHead is refused until Start returns. A block that is stored before that is
+// found once the engine has started.
+func TestChainHeadDuringStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		chain := &fakeChain{cfg: legacyConfig(), current: newEmptyBlock(0, common.Hash{})}
+		b, _ := newTestBackend(t, chain)
+		validators := []common.Address{b.address}
+		mValset := valset_mock.NewMockValsetModule(ctrl)
+		stored := false
+		mValset.EXPECT().GetCouncil(gomock.Any()).DoAndReturn(func(uint64) ([]common.Address, error) {
+			if !stored {
+				stored = true
+				chain.current = newIstanbulBlock(t, b, 1, common.Hash{})
+				require.ErrorIs(t, b.NewChainHead(), errStoppedEngine)
+			}
+			return validators, nil
+		}).AnyTimes()
+		mValset.EXPECT().GetDemotedValidators(gomock.Any()).Return(nil, nil).AnyTimes()
+		mValset.EXPECT().GetCommittee(gomock.Any(), gomock.Any()).Return(validators, nil).AnyTimes()
+		mValset.EXPECT().GetProposer(gomock.Any(), gomock.Any()).Return(b.address, nil).AnyTimes()
+		b.RegisterKaiaxModules(gov_mock.NewMockGovModule(ctrl), mValset)
+
+		require.NoError(t, b.Start(chain, nil))
+		synctest.Wait()
+		require.Equal(t, uint64(2), b.currentView.Load().(*bft.View).Sequence.Uint64())
+		require.ErrorIs(t, b.Start(chain, nil), errStartedEngine)
+		require.NoError(t, b.Stop())
+		require.ErrorIs(t, b.Stop(), errStoppedEngine)
+	})
 }

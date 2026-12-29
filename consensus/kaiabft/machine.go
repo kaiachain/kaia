@@ -23,11 +23,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/common/prque"
 	"github.com/kaiachain/kaia/consensus"
 	"github.com/kaiachain/kaia/consensus/bft"
 	"github.com/kaiachain/kaia/consensus/istanbul"
+	"github.com/kaiachain/kaia/crypto"
 	"github.com/kaiachain/kaia/event"
 	"github.com/kaiachain/kaia/kaiax/valset"
 )
@@ -64,7 +66,8 @@ var (
 // The event loop owns the state, and other goroutines reach it only through the
 // event mux. start sets the first round before the loop runs.
 type machine struct {
-	b *backend
+	b   *backend
+	run *run
 
 	// Subscriptions
 	events     *event.TypeMuxSubscription
@@ -83,6 +86,20 @@ type machine struct {
 	prepares   *messageSet
 	commits    *messageSet
 	lockedHash common.Hash
+	// preparedCertificate is the signed quorum behind lockedHash, kept across
+	// rounds with the lock and advertised in ROUND CHANGEs after the Permissionless fork.
+	preparedCertificate *bft.PreparedCertificate
+
+	// Prepared-certificate recovery (recovery.go). roundChangeCertificate is the
+	// stripped signed ROUND CHANGE quorum that started the current round. The
+	// caches hold verified certificates per (sequence, round, digest), each
+	// block once per digest, and the Evidence bytes already verified. All are
+	// cleared on a new height.
+	roundChangeCertificate []*bft.Message
+	preparedBlocks         map[common.Hash]*types.Block
+	preparedCertificates   map[preparedEvidenceKey]*bft.PreparedCertificate
+	verifiedEvidence       map[verifiedEvidenceKey]struct{}
+	executedProposals      map[common.Hash]struct{} // locked blocks executed by verifyLockedProposalExecution this height
 
 	// Committee state for current round
 	qualified            *valset.AddressSet
@@ -92,12 +109,14 @@ type machine struct {
 	f                    int
 
 	pendingRequest        *bft.Request
+	proposedView          *bft.View // the last view in which this node signed a PRE-PREPARE
 	waitingForRoundChange bool
 
 	// Backlog
-	backlogs           map[common.Address]*prque.Prque
-	backlogPreprepares map[common.Address]backlogPreprepare // the one retained PRE-PREPARE per sender
-	backlogsMu         sync.Mutex
+	backlogs                  map[common.Address]*prque.Prque
+	backlogEvidenceBytes      map[common.Address]uint64            // retained ROUND CHANGE Evidence bytes per sender
+	backlogTotalEvidenceBytes uint64                               // retained ROUND CHANGE Evidence bytes across senders
+	backlogPreprepares        map[common.Address]backlogPreprepare // the one retained PRE-PREPARE per sender
 
 	// Round change
 	roundChangeSets map[uint64]*messageSet
@@ -111,12 +130,16 @@ type machine struct {
 }
 
 func newMachine(b *backend) *machine {
-	return &machine{
-		b:                  b,
-		backlogs:           make(map[common.Address]*prque.Prque),
-		backlogPreprepares: make(map[common.Address]backlogPreprepare),
-		roundChangeSets:    make(map[uint64]*messageSet),
+	m := &machine{
+		b:                    b,
+		run:                  b.run,
+		backlogs:             make(map[common.Address]*prque.Prque),
+		backlogEvidenceBytes: make(map[common.Address]uint64),
+		backlogPreprepares:   make(map[common.Address]backlogPreprepare),
+		roundChangeSets:      make(map[uint64]*messageSet),
 	}
+	m.resetPreparedEvidence()
+	return m
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +188,9 @@ func (m *machine) runLoop() {
 			}
 			switch e := ev.Data.(type) {
 			case requestEvent:
+				if e.run != m.run {
+					continue // posted late by a run that has ended
+				}
 				if err := m.handleRequest(&bft.Request{Proposal: e.Proposal}); err != nil {
 					logger.Debug("Dropped block request", "err", err)
 				}
@@ -222,7 +248,8 @@ func (m *machine) handleMsg(payload []byte) error {
 }
 
 func (m *machine) handleCheckedMsg(msg *wireMessage, src common.Address) error {
-	if err := checkMessageSize(msg); err != nil {
+	if err := checkMessageSize(msg, m.b.isPermissionlessAt); err != nil {
+		logger.Debug("Discarding oversized message", "from", src, "code", msg.Code, "bytes", retainedMessageBytes(msg))
 		return err
 	}
 
@@ -262,6 +289,9 @@ func (m *machine) handleRequest(request *bft.Request) error {
 	if request == nil || request.Proposal == nil {
 		return bft.ErrInvalidMessage
 	}
+	if m.sequence == nil {
+		return errFutureMessage
+	}
 	cmp := m.sequence.Cmp(request.Proposal.Number())
 	if cmp > 0 {
 		return errOldMessage
@@ -270,7 +300,9 @@ func (m *machine) handleRequest(request *bft.Request) error {
 		return errFutureMessage
 	}
 	m.pendingRequest = request
-	if m.state == stateAcceptRequest {
+	// While this node waits for a round change, it has left its round and has not
+	// entered the next one. startNewRound proposes the request when it does.
+	if m.state == stateAcceptRequest && !m.waitingForRoundChange {
 		m.sendPreprepare(request)
 	}
 	return nil
@@ -319,6 +351,26 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 		return errIgnored
 	}
 
+	permissionless := m.b.isPermissionlessAt(pp.View.Sequence.Uint64())
+	var highestPrepared *bft.PreparedCertificate
+	if permissionless {
+		// An unjustified proposal is the proposer's signed misbehaviour, like a
+		// proposal that fails verification: start the next round.
+		if pp.View.Round.Sign() == 0 {
+			if len(pp.RoundChangeCertificate) != 0 || len(pp.PreparedMessages) != 0 {
+				m.sendNextRoundChange("handlePreprepare: justification at round 0")
+				return bft.ErrInvalidMessage
+			}
+		} else {
+			var err error
+			if highestPrepared, err = m.verifyRecoveryJustification(pp); err != nil {
+				logger.Warn("Invalid round-change justification in PRE-PREPARE", "view", pp.View, "err", err)
+				m.sendNextRoundChange("handlePreprepare: invalid round-change justification")
+				return bft.ErrInvalidMessage
+			}
+		}
+	}
+
 	if duration, err := m.b.verify(pp.Proposal); err != nil {
 		if err == consensus.ErrFutureBlock {
 			m.stopFuturePreprepareTimer()
@@ -331,6 +383,21 @@ func (m *machine) handlePreprepare(msg *wireMessage, src common.Address) error {
 			m.sendNextRoundChange("handlePreprepare: verification failure")
 		}
 		return err
+	}
+
+	if permissionless {
+		// The justification verified above already forces the proposal to any
+		// value that could have been decided, so a local lock is not compared.
+		// It is kept for the next ROUND CHANGE until a PREPARE quorum at this
+		// view replaces it; a carried certificate proves only a prior round, so
+		// a quorum is re-established here before COMMIT.
+		if highestPrepared != nil {
+			m.adoptPreparedCertificate(highestPrepared)
+		}
+		m.acceptPreprepare(pp)
+		m.setState(statePreprepared)
+		m.sendPrepare()
+		return nil
 	}
 
 	if m.isHashLocked() {
@@ -377,8 +444,12 @@ func (m *machine) handlePrepare(msg *wireMessage, src common.Address) error {
 
 	m.prepares.Add(msg)
 
+	// Where the hash-lock shortcut applies (before the Permissionless fork), a
+	// node locked on this digest commits directly; otherwise it must establish
+	// a certificate for this round before committing.
 	if m.state < statePrepared {
-		if m.isHashLocked() && prepare.Digest == m.lockedHash {
+		if !m.b.isPermissionlessAt(prepare.View.Sequence.Uint64()) &&
+			m.isHashLocked() && prepare.Digest == m.lockedHash {
 			logger.Info("Received prepare matching hash-locked proposal, moving to Prepared",
 				"seq", m.sequence, "round", m.round, "from", src)
 			m.setState(statePrepared)
@@ -421,9 +492,11 @@ func (m *machine) handleCommit(msg *wireMessage, src common.Address) error {
 
 	m.commits.Add(msg)
 
-	// Both PREPARE and COMMIT messages count for the prepared quorum.
+	// Both PREPARE and COMMIT messages count for the prepared quorum. The
+	// hash-lock shortcut applies only before the Permissionless fork.
 	if m.state < statePrepared {
-		if m.isHashLocked() && commit.Digest == m.lockedHash {
+		if !m.b.isPermissionlessAt(commit.View.Sequence.Uint64()) &&
+			m.isHashLocked() && commit.Digest == m.lockedHash {
 			logger.Info("Received commit matching hash-locked proposal, moving to Prepared",
 				"seq", m.sequence, "round", m.round, "from", src)
 			m.setState(statePrepared)
@@ -454,11 +527,25 @@ func (m *machine) handleRoundChange(msg *wireMessage, src common.Address) error 
 	if err := msg.Decode(&rc); err != nil {
 		return bft.ErrInvalidMessage
 	}
+	if rc == nil || rc.View == nil || rc.View.Sequence == nil || !rc.View.Sequence.IsUint64() {
+		return bft.ErrInvalidMessage
+	}
+	permissionless := m.b.isPermissionlessAt(rc.View.Sequence.Uint64())
+	// The message form before the Permissionless fork has no claim or Evidence.
+	if !permissionless && (len(msg.Evidence) != 0 || msg.Prepared != nil) {
+		return bft.ErrInvalidMessage
+	}
+	// The Evidence must match the hash its sender signed before the envelope
+	// can be retained, so a relay cannot attach other Evidence to a claim.
+	if permissionless && !roundChangeEvidenceMatchesClaim(msg) {
+		return bft.ErrInvalidMessage
+	}
 	if err := m.checkMessage(bft.MsgRoundChange, rc.View); err != nil {
 		return err
 	}
-	// A ROUND CHANGE carries the parent of its height. Do not count a vote of
-	// a node that builds on another block.
+	// A ROUND CHANGE carries the parent of its height. Do not count a vote of a
+	// node that builds on another block. After the Permissionless fork it would
+	// also make the certificate of the next proposer fail.
 	if rc.PrevHash != m.parentHash {
 		return errInconsistentSubject
 	}
@@ -466,9 +553,23 @@ func (m *machine) handleRoundChange(msg *wireMessage, src common.Address) error 
 	if !m.committee.Contains(src) {
 		return errNotFromCommittee
 	}
+	// Reject unretainable messages before verifying the potentially large
+	// Evidence.
+	if err := m.checkRoundChange(rc.View.Round, msg); err != nil {
+		logger.Trace("Discarding ROUND CHANGE before certificate verification", "from", msg.Address, "round", rc.View.Round, "err", err)
+		return err
+	}
+	if permissionless {
+		if _, err := m.verifyRoundChangeEvidence(msg, rc.View); err != nil {
+			logger.Warn("Invalid prepared certificate in ROUND CHANGE", "from", msg.Address, "err", err)
+			return bft.ErrInvalidMessage
+		}
+	}
 
 	cv := m.currentView()
-	num, err := m.addRoundChange(rc.View.Round, msg)
+	// The Evidence has been verified and cached; retain only the signed
+	// envelope.
+	num, err := m.addRoundChange(rc.View.Round, msg.withoutEvidence())
 	if err != nil {
 		// Rejections are expected under load.
 		logger.Trace("Discarding ROUND CHANGE", "from", msg.Address, "round", rc.View.Round, "err", err)
@@ -484,9 +585,12 @@ func (m *machine) handleRoundChange(msg *wireMessage, src common.Address) error 
 		"waiting", m.waitingForRoundChange, "state", stateNames[m.state])
 
 	if num == numStartNewRound && (m.waitingForRoundChange || cv.Round.Cmp(rc.View.Round) < 0) {
-		logger.Warn("[RC] Received 2f+1 round change messages, starting new round",
+		logger.Warn("[RC] Received a quorum of round change messages, starting new round",
 			"seq", cv.Sequence, "currentRound", cv.Round, "newRound", rc.View.Round,
 			"proposer", m.proposer, "prepares", m.prepares.Size(), "commits", m.commits.Size())
+		if permissionless {
+			m.roundChangeCertificate = m.roundChangeMessages(rc.View.Round)
+		}
 		m.startNewRound(rc.View.Round)
 		return nil
 	}
@@ -516,6 +620,8 @@ func (m *machine) handleTimeout(nextView *bft.View) {
 	if lastProposal.Number().Cmp(nextView.Sequence) >= 0 {
 		logger.Debug("[RC] Timeout outdated, chain already advanced",
 			"blockNumber", lastProposal.Number().Uint64(), "timeoutSeq", nextView.Sequence, "timeoutRound", nextView.Round)
+		// Start the next height if the chain head event did not.
+		m.handleChainHead()
 		return
 	}
 
@@ -543,10 +649,9 @@ func (m *machine) handleTimeout(nextView *bft.View) {
 
 func (m *machine) handleChainHead() {
 	lastProposal := m.b.chain.CurrentBlock()
-	if lastProposal == nil || m.sequence == nil {
-		return
-	}
-	if lastProposal.Number().Cmp(m.sequence) >= 0 {
+	// m.sequence is nil if the first round could not start, for example because
+	// the committee was not available yet. Try again with the new head.
+	if m.sequence == nil || lastProposal.Number().Cmp(m.sequence) >= 0 {
 		m.startNewRound(common.Big0)
 	}
 }
@@ -603,6 +708,9 @@ func (m *machine) startNewRound(round *big.Int) {
 	}
 
 	m.b.currentView.Store(newView)
+	if !roundChange {
+		m.b.startSealHeight(seq)
+	}
 
 	// Reset round state.
 	m.sequence = newView.Sequence
@@ -626,14 +734,17 @@ func (m *machine) startNewRound(round *big.Int) {
 	m.b.metrics.CurrentRound.Update(m.round.Int64())
 
 	if roundChange && m.isHashLocked() {
-		// Keep the locked preprepare and proposal.
+		// Keep the locked preprepare, proposal and prepared certificate.
 	} else if !roundChange {
 		m.preprepare = nil
 		m.lockedHash = common.Hash{}
+		m.preparedCertificate = nil
 		m.pendingRequest = nil
+		m.resetPreparedEvidence()
 	} else {
 		m.preprepare = nil
 		m.lockedHash = common.Hash{}
+		m.preparedCertificate = nil
 	}
 	if m.isHashLocked() {
 		m.b.metrics.HashLock.Update(1)
@@ -649,10 +760,33 @@ func (m *machine) startNewRound(round *big.Int) {
 	m.processBacklog()
 
 	if roundChange && m.isProposer() {
-		if m.isHashLocked() && m.preprepare != nil {
+		permissionless := m.b.isPermissionlessAt(seq)
+		proposedPrepared := false
+		if permissionless && len(m.roundChangeCertificate) > 0 {
+			_, prepared, err := m.roundChangeJustification(m.roundChangeCertificate, newView)
+			if err != nil {
+				logger.Error("Invalid round-change certificate selected for new round", "err", err)
+				m.sendNextRoundChange("startNewRound: invalid round-change certificate")
+				return
+			}
+			if prepared != nil {
+				m.sendPreprepare(&bft.Request{Proposal: prepared.Proposal})
+				proposedPrepared = true
+			}
+		}
+		// Before the fork a locked proposer re-proposes its lock. After it,
+		// roundChangeJustification above already selected the value.
+		switch {
+		case proposedPrepared:
+		case !permissionless && m.isHashLocked() && m.preprepare != nil:
 			m.sendPreprepare(&bft.Request{Proposal: m.preprepare.Proposal})
-		} else if m.pendingRequest != nil {
+		case m.pendingRequest != nil && !m.b.hasBadProposal(m.pendingRequest.Proposal.Hash()):
 			m.sendPreprepare(m.pendingRequest)
+		default:
+			// This node has no block to propose. Ask the worker for one.
+			logger.Info("Requesting a block for the round-change proposer",
+				"seq", newView.Sequence, "round", newView.Round)
+			m.b.eventMux.Post(newSequenceEvent{})
 		}
 	}
 
@@ -720,14 +854,44 @@ func (m *machine) sendPreprepare(request *bft.Request) {
 	if m.sequence.Cmp(request.Proposal.Number()) != 0 || !m.isProposer() {
 		return
 	}
-	if m.isHashLocked() && request.Proposal.Hash() != m.lockedHash {
+	curView := m.currentView()
+	permissionless := m.b.isPermissionlessAt(curView.Sequence.Uint64())
+	// After the fork the justification below selects the value, which can be newer
+	// than the lock of this node.
+	if !permissionless && m.isHashLocked() && request.Proposal.Hash() != m.lockedHash {
 		return
 	}
-	curView := m.currentView()
-	encoded, err := bft.Encode(&bft.Preprepare{View: curView, Proposal: request.Proposal})
+	// Sign one proposal per view. A build that ends late and the build that was
+	// requested in its place can both arrive before the first one is accepted, and
+	// a restarted engine begins again at the first round of the height.
+	if last := m.proposedView; last != nil && last.Sequence.Cmp(curView.Sequence) == 0 && last.Round.Cmp(curView.Round) >= 0 {
+		logger.Debug("Skip a second proposal in one view", "view", curView, "hash", request.Proposal.Hash())
+		return
+	}
+	pp := &bft.Preprepare{View: curView, Proposal: request.Proposal}
+	if permissionless && curView.Round.Sign() > 0 {
+		certificate, highest, err := m.roundChangeJustification(m.roundChangeCertificate, curView)
+		if err != nil {
+			logger.Error("Failed to justify PRE-PREPARE", "view", curView, "err", err)
+			return
+		}
+		if highest != nil && highest.Proposal.Hash() != request.Proposal.Hash() {
+			// A late request must not be proposed with a justification that
+			// proves another value; receivers would reject it.
+			logger.Debug("Skip PRE-PREPARE that differs from the justified value", "view", curView,
+				"justified", highest.Proposal.Hash(), "requested", request.Proposal.Hash())
+			return
+		}
+		pp.RoundChangeCertificate = certificate
+		if highest != nil {
+			pp.PreparedMessages = highest.Messages
+		}
+	}
+	encoded, err := bft.Encode(pp)
 	if err != nil {
 		return
 	}
+	m.proposedView = curView
 	m.broadcastMsg(&wireMessage{
 		Hash: request.Proposal.ParentHash(),
 		Code: bft.MsgPreprepare,
@@ -802,24 +966,54 @@ func (m *machine) sendRoundChange(round *big.Int) {
 		Sequence: new(big.Int).Set(cv.Sequence),
 	})
 
+	cv = m.currentView()
 	// The chain head may already have moved on to the block of this height, so
 	// use the parent that was recorded when the height started.
 	rc := &bft.Subject{
-		View:     m.currentView(),
+		View:     cv,
 		PrevHash: m.parentHash,
+	}
+	msg := &wireMessage{Hash: rc.PrevHash, Code: bft.MsgRoundChange}
+	// Sign only the prepared round and digest; the certificate rides as the
+	// unsigned Evidence so a PRE-PREPARE can embed this message without repeating
+	// the block. A lock on a block known to be bad is not claimed.
+	if cert := m.preparedCertificate; cert != nil && m.isHashLocked() && m.b.isPermissionlessAt(cv.Sequence.Uint64()) {
+		cert = m.canonicalPreparedCertificate(cert)
+		evidence, err := bft.Encode(cert)
+		if err != nil {
+			logger.Error("Failed to encode prepared certificate", "err", err)
+			return
+		}
+		msg.Evidence = evidence
+		msg.Prepared = &bft.PreparedClaim{
+			Round:        new(big.Int).Set(cert.View.Round),
+			Digest:       cert.Proposal.Hash(),
+			EvidenceHash: crypto.Keccak256Hash(evidence),
+		}
 	}
 	payload, err := bft.Encode(rc)
 	if err != nil {
 		return
 	}
-	m.broadcastMsg(&wireMessage{
-		Hash: rc.PrevHash,
-		Code: bft.MsgRoundChange,
-		Msg:  payload,
-	})
+	msg.Msg = payload
+	m.broadcastMsg(msg)
 }
 
 func (m *machine) broadcastMsg(msg *wireMessage) {
+	payload := m.signPayload(msg)
+	if payload == nil {
+		return
+	}
+	if consensusP2PMessageSize(payload) > maxConsensusP2PMessageBytes {
+		logger.Error("Consensus message exceeds P2P size limit", "code", msg.Code, "bytes", consensusP2PMessageSize(payload))
+		return
+	}
+	go m.b.eventMux.Post(messageEvent{Hash: msg.Hash, Payload: payload})
+}
+
+// signPayload signs msg as this node and returns its bytes on the network, or nil
+// if it cannot be signed.
+func (m *machine) signPayload(msg *wireMessage) []byte {
 	msg.Address = m.b.address
 	msg.CommittedSeal = []byte{}
 	// Sign the block that the COMMIT names. For sendCommitForOldBlock this is not
@@ -827,12 +1021,12 @@ func (m *machine) broadcastMsg(msg *wireMessage) {
 	if msg.Code == bft.MsgCommit {
 		var sub *bft.Subject
 		if err := msg.Decode(&sub); err != nil {
-			return
+			return nil
 		}
 		seal, err := m.b.sign(m.b.committedSealPreimage(sub.View, sub.Digest))
 		if err != nil {
 			logger.Error("Failed to sign committed seal", "msg", msg, "err", err)
-			return
+			return nil
 		}
 		msg.CommittedSeal = seal
 	}
@@ -840,20 +1034,20 @@ func (m *machine) broadcastMsg(msg *wireMessage) {
 	data, err := msg.PayloadNoSigForFork(m.b.isPermissionlessAt)
 	if err != nil {
 		logger.Error("Failed to encode message", "msg", msg, "err", err)
-		return
+		return nil
 	}
 	msg.Signature, err = m.b.sign(data)
 	if err != nil {
 		logger.Error("Failed to sign message", "msg", msg, "err", err)
-		return
+		return nil
 	}
 
 	payload, err := msg.PayloadForFork(m.b.isPermissionlessAt)
 	if err != nil {
 		logger.Error("Failed to encode signed message", "msg", msg, "err", err)
-		return
+		return nil
 	}
-	go m.b.eventMux.Post(messageEvent{Hash: msg.Hash, Payload: payload})
+	return payload
 }
 
 func (m *machine) doCommit() {
@@ -935,14 +1129,21 @@ func (m *machine) setState(s uint64) {
 	m.processBacklog()
 }
 
+// lockHash locks the accepted proposal. After the Permissionless fork it also
+// keeps the quorum votes of this view as the prepared certificate behind the
+// lock, replacing an older one.
 func (m *machine) lockHash() {
 	if m.preprepare != nil {
 		m.lockedHash = m.preprepare.Proposal.Hash()
+		if m.b.isPermissionlessAt(m.sequence.Uint64()) {
+			m.preparedCertificate = m.buildPreparedCertificate()
+		}
 	}
 }
 
 func (m *machine) unlockHash() {
 	m.lockedHash = common.Hash{}
+	m.preparedCertificate = nil
 }
 
 func (m *machine) isHashLocked() bool {
@@ -1153,24 +1354,41 @@ const (
 
 // checkMessageSize rejects an oversized PREPARE, COMMIT or ROUND CHANGE before
 // any retention path. A PRE-PREPARE carries a block and is exempt; the single
-// backlog slot per sender bounds how many of them are retained.
-func checkMessageSize(msg *wireMessage) error {
-	if msg.Code == bft.MsgPreprepare {
-		return nil
-	}
-	if retainedMessageBytes(msg) > maxSubjectMessageBytes {
+// backlog slot per sender bounds how many of them are retained. A ROUND CHANGE
+// may attach a prepared certificate as its unsigned Evidence, so only the
+// signed part is held to the subject limit; every message, Evidence included,
+// is held to the P2P limit.
+func checkMessageSize(msg *wireMessage, fork func(uint64) bool) error {
+	retained := retainedMessageBytes(msg)
+	if msg.Code != bft.MsgPreprepare && retained-uint64(len(msg.Evidence)) > maxSubjectMessageBytes {
 		return errMessageTooLarge
+	}
+	// Only encode near the boundary, where RLP headers and the ConsensusMsg
+	// wrapper can push a message over it.
+	if retained >= maxConsensusP2PMessageBytes-2048 {
+		payload, err := msg.PayloadForFork(fork)
+		if err != nil || consensusP2PMessageSize(payload) > maxConsensusP2PMessageBytes {
+			return errMessageTooLarge
+		}
 	}
 	return nil
 }
 
-// retainedMessageBytes reports the memory a retained message occupies.
+// retainedMessageBytes reports the memory a retained message occupies. A
+// prepared claim is signed but kept outside Msg, so it is counted here.
 func retainedMessageBytes(msg *wireMessage) uint64 {
-	return uint64(len(msg.Msg)) + uint64(len(msg.Signature)) + uint64(len(msg.CommittedSeal))
+	size := uint64(len(msg.Msg)) + uint64(len(msg.Signature)) + uint64(len(msg.CommittedSeal)) + uint64(len(msg.Evidence))
+	if claim := msg.Prepared; claim != nil {
+		size += 2 * common.HashLength
+		if claim.Round != nil {
+			size += uint64(len(claim.Round.Bytes()))
+		}
+	}
+	return size
 }
 
 // backlogPreprepare is the one PRE-PREPARE retained per sender, with its view
-// and parent hash decoded once at retention.
+// decoded once at retention.
 type backlogPreprepare struct {
 	msg  *wireMessage
 	view *bft.View
@@ -1186,11 +1404,13 @@ func (m *machine) storeBacklog(msg *wireMessage, src common.Address) {
 	}
 	view := backlogMessageView(msg)
 	if view == nil || m.isBacklogSequenceTooFar(view.Sequence) {
+		logger.Trace("Discarding future message: no view, or too far ahead", "from", src, "code", msg.Code, "view", view)
 		return
 	}
 
 	if msg.Code == bft.MsgPreprepare {
 		if held, ok := m.backlogPreprepares[src]; ok && view.Cmp(held.view) <= 0 {
+			logger.Trace("Discarding future PRE-PREPARE: not newer than the retained one", "from", src, "view", view, "retained", held.view)
 			return
 		}
 		m.backlogPreprepares[src] = backlogPreprepare{msg: msg, view: view}
@@ -1198,7 +1418,21 @@ func (m *machine) storeBacklog(msg *wireMessage, src common.Address) {
 	}
 
 	if queue := m.backlogs[src]; queue != nil && queue.Size() >= maxBacklogMessagesPerSender {
+		logger.Trace("Discarding future message: sender limit reached", "from", src, "code", msg.Code, "view", view)
 		return
+	}
+	evidenceBytes := uint64(len(msg.Evidence))
+	if evidenceBytes != 0 {
+		if evidenceBytes > maxBacklogEvidenceBytesPerSender ||
+			m.backlogEvidenceBytes[src] > maxBacklogEvidenceBytesPerSender-evidenceBytes {
+			logger.Trace("Discarding future ROUND CHANGE: sender Evidence limit reached", "from", src, "bytes", evidenceBytes)
+			return
+		}
+		if evidenceBytes > maxBacklogEvidenceBytes ||
+			m.backlogTotalEvidenceBytes > maxBacklogEvidenceBytes-evidenceBytes {
+			logger.Trace("Discarding future ROUND CHANGE: total Evidence limit reached", "from", src, "bytes", evidenceBytes)
+			return
+		}
 	}
 	backlog := m.backlogs[src]
 	if backlog == nil {
@@ -1208,6 +1442,10 @@ func (m *machine) storeBacklog(msg *wireMessage, src common.Address) {
 	// toPriority truncates the sequence, so it runs only after
 	// isBacklogSequenceTooFar has rejected sequences that do not fit in uint64.
 	backlog.Push(msg, toPriority(msg.Code, view))
+	if evidenceBytes != 0 {
+		m.backlogEvidenceBytes[src] += evidenceBytes
+		m.backlogTotalEvidenceBytes += evidenceBytes
+	}
 }
 
 func (m *machine) isBacklogSequenceTooFar(sequence *big.Int) bool {
@@ -1216,6 +1454,27 @@ func (m *machine) isBacklogSequenceTooFar(sequence *big.Int) bool {
 	}
 	maxSequence := new(big.Int).Add(m.sequence, big.NewInt(maxBacklogSequencesAhead))
 	return sequence.Cmp(maxSequence) > 0
+}
+
+// removeBacklogMessage releases the Evidence bytes of a queued message.
+func (m *machine) removeBacklogMessage(src common.Address, msg *wireMessage) {
+	evidenceBytes := uint64(len(msg.Evidence))
+	if evidenceBytes == 0 {
+		return
+	}
+	senderBytes := m.backlogEvidenceBytes[src]
+	if senderBytes < evidenceBytes || m.backlogTotalEvidenceBytes < evidenceBytes {
+		// An internal invariant violation; keep the conservative accounting.
+		logger.Error("Inconsistent backlog evidence accounting", "from", src,
+			"messageBytes", evidenceBytes, "senderBytes", senderBytes, "totalBytes", m.backlogTotalEvidenceBytes)
+		return
+	}
+	if senderBytes == evidenceBytes {
+		delete(m.backlogEvidenceBytes, src)
+	} else {
+		m.backlogEvidenceBytes[src] = senderBytes - evidenceBytes
+	}
+	m.backlogTotalEvidenceBytes -= evidenceBytes
 }
 
 // backlogMessageView decodes the view a message belongs to. It is nil when the
@@ -1274,6 +1533,7 @@ func (m *machine) processBacklog() {
 				backlog.Push(msg, prio)
 				break
 			}
+			m.removeBacklogMessage(src, msg)
 		}
 		if backlog.Empty() {
 			delete(m.backlogs, src)
@@ -1292,26 +1552,14 @@ func toPriority(msgCode uint64, view *bft.View) int64 {
 // Round change set
 // ---------------------------------------------------------------------------
 
-// addRoundChange retains a ROUND CHANGE only when its round is within
-// maxRoundChangeRoundsAhead of the current round, and keeps at most a quorum's
-// worth of senders per round: a further distinct sender cannot change the
-// outcome. A rejected message never leaves an empty bucket behind.
+// addRoundChange retains a ROUND CHANGE that checkRoundChange has accepted, and
+// returns the number of messages of its round. A rejected message never leaves an
+// empty bucket behind.
 func (m *machine) addRoundChange(round *big.Int, msg *wireMessage) (int, error) {
-	if !round.IsUint64() {
-		return 0, bft.ErrInvalidMessage
-	}
-
-	maxRound := new(big.Int).Add(m.round, big.NewInt(maxRoundChangeRoundsAhead))
-	if round.Cmp(maxRound) > 0 {
-		return 0, errRoundChangeTooFar
-	}
 	r := round.Uint64()
 	messages := m.roundChangeSets[r]
 	if messages == nil {
 		messages = newMessageSet(m.qualified)
-	}
-	if messages.Get(msg.Address) == nil && messages.Size() >= m.requiredMessageCount {
-		return 0, errRoundChangeLimit
 	}
 	if err := messages.Add(msg); err != nil {
 		return 0, err

@@ -193,11 +193,14 @@ func subjectMsg(t *testing.T, code uint64, src common.Address, seq, round int64)
 	return &wireMessage{Code: code, Msg: mustEncode(t, sub), Address: src}
 }
 
-// newIstanbulBlock returns an empty block whose header has the istanbul extra
-// data, so that a round and seals can be written to it.
+// newIstanbulBlock returns an empty block of b, whose header has the istanbul extra
+// data, so that a round and committed seals can be written to it.
 func newIstanbulBlock(t *testing.T, b *backend, number int64, parent common.Hash) *types.Block {
 	header := &types.Header{Number: big.NewInt(number), ParentHash: parent, Time: big.NewInt(0)}
 	require.NoError(t, b.sealer.WriteValidators(header, []common.Address{b.address}))
+	seal, err := b.sealer.MakeAuthorSeal(header)
+	require.NoError(t, err)
+	require.NoError(t, b.sealer.WriteAuthorSeal(header, seal))
 	return types.NewBlock(header, nil, nil)
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/consensus"
 	"github.com/kaiachain/kaia/consensus/bft"
+	"github.com/kaiachain/kaia/consensus/istanbul"
 	"github.com/kaiachain/kaia/crypto"
 	"github.com/kaiachain/kaia/kaiax/gov"
 	gov_mock "github.com/kaiachain/kaia/kaiax/gov/mock"
@@ -70,6 +71,9 @@ func TestMessageAdmission(t *testing.T) {
 		return &bft.Subject{View: &bft.View{Sequence: big.NewInt(seq), Round: big.NewInt(round)}, Digest: digest, PrevHash: prevHash}
 	}
 
+	impossible := subject(0, 0, common.Hash{}, parent)
+	impossible.View.Sequence.Lsh(common.Big1, 64)
+
 	type message struct {
 		name   string
 		code   uint64
@@ -87,6 +91,7 @@ func TestMessageAdmission(t *testing.T) {
 		{"ROUND CHANGE of a past round", bft.MsgRoundChange, member, subject(10, 0, common.Hash{}, parent), errOldMessage},
 		{"ROUND CHANGE of a past height", bft.MsgRoundChange, member, subject(9, 2, common.Hash{}, parent), errOldMessage},
 		{"ROUND CHANGE of a later height", bft.MsgRoundChange, member, subject(11, 0, common.Hash{}, parent), errFutureMessage},
+		{"ROUND CHANGE of an impossible height", bft.MsgRoundChange, member, impossible, bft.ErrInvalidMessage},
 		{"undecodable ROUND CHANGE", bft.MsgRoundChange, member, nil, bft.ErrInvalidMessage},
 	}
 	for code, name := range map[uint64]string{bft.MsgPrepare: "PREPARE", bft.MsgCommit: "COMMIT"} {
@@ -161,6 +166,32 @@ func TestVotesWhileWaitingForRoundChange(t *testing.T) {
 		require.Equal(t, i+1, queuedMessages(m, member))
 	}
 	require.Zero(t, m.prepares.Size()+m.commits.Size())
+}
+
+// A message counts only if a qualified validator signed it in its own name.
+func TestMessageSigner(t *testing.T) {
+	chain := &fakeChain{cfg: permissionlessConfig(), current: newEmptyBlock(9, common.Hash{})}
+	block := newEmptyBlock(10, common.Hash{1})
+	b, _ := newTestBackend(t, chain)
+	member, _ := newTestBackend(t, chain)
+	outsider, _ := newTestBackend(t, chain)
+	m := newTestMachine(b, 10, 0, block, []common.Address{b.address, member.address})
+	prepare := func(signer *backend, sender common.Address) []byte {
+		msg := &wireMessage{Hash: block.ParentHash(), Code: bft.MsgPrepare, Msg: mustEncode(t, m.subject()), Address: sender}
+		data, err := msg.PayloadNoSigForFork(b.isPermissionlessAt)
+		require.NoError(t, err)
+		msg.Signature, err = signer.sign(data)
+		require.NoError(t, err)
+		payload, err := msg.PayloadForFork(b.isPermissionlessAt)
+		require.NoError(t, err)
+		return payload
+	}
+	require.ErrorIs(t, m.handleMsg(prepare(outsider, outsider.address)), istanbul.ErrUnauthorizedAddress)
+	require.ErrorIs(t, m.handleMsg(prepare(outsider, member.address)), istanbul.ErrUnauthorizedAddress)
+	require.ErrorIs(t, m.handleMsg(prepare(member, b.address)), bft.ErrInvalidSigner)
+	require.Zero(t, m.prepares.Size())
+	require.NoError(t, m.handleMsg(prepare(member, member.address)))
+	require.Equal(t, 1, m.prepares.Size())
 }
 
 // The same message arrives from several peers. Only the first copy is handled.

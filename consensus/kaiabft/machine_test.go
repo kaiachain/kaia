@@ -18,6 +18,7 @@ package kaiabft
 
 import (
 	"crypto/ecdsa"
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
@@ -93,7 +94,45 @@ func TestSendPreprepareRespectsLock(t *testing.T) {
 	require.Equal(t, m.lockedHash, pp.Proposal.Hash())
 }
 
-// A block built for a later height does not replace the pending request of the
+// A proposer signs one proposal in a view, also when a second block of its worker
+// arrives before the first proposal has come back to it.
+func TestOneProposalPerView(t *testing.T) {
+	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: newEmptyBlock(9, common.Hash{1})})
+	m := newTestMachine(b, 10, 0, nil, []common.Address{b.address})
+	m.state, m.proposer = stateAcceptRequest, b.address
+	msgs, unsubscribe := captureMessages(b)
+	defer unsubscribe()
+
+	first, second := newIstanbulBlock(t, b, 10, common.Hash{1}), newIstanbulBlock(t, b, 10, common.Hash{2})
+	require.NoError(t, m.handleRequest(&bft.Request{Proposal: first}))
+	require.NoError(t, m.handleRequest(&bft.Request{Proposal: second}))
+	var pp *bft.Preprepare
+	require.NoError(t, recvMessage(t, b, msgs).Decode(&pp))
+	require.Equal(t, first.Hash(), pp.Proposal.Hash())
+	expectNoMessage(t, msgs)
+
+	m.round = common.Big1
+	require.NoError(t, m.handleRequest(&bft.Request{Proposal: second}))
+	require.NoError(t, recvMessage(t, b, msgs).Decode(&pp))
+	require.Equal(t, second.Hash(), pp.Proposal.Hash())
+}
+
+// A node that waits for a round change has left its round, so a block that arrives
+// then is kept for the next round but not proposed.
+func TestRequestWhileWaitingForRoundChange(t *testing.T) {
+	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: newEmptyBlock(9, common.Hash{1})})
+	m := newTestMachine(b, 10, 1, nil, []common.Address{b.address})
+	m.state, m.proposer, m.waitingForRoundChange = stateAcceptRequest, b.address, true
+	msgs, unsubscribe := captureMessages(b)
+	defer unsubscribe()
+
+	block := newIstanbulBlock(t, b, 10, common.Hash{1})
+	require.NoError(t, m.handleRequest(&bft.Request{Proposal: block}))
+	expectNoMessage(t, msgs)
+	require.Equal(t, block.Hash(), m.pendingRequest.Proposal.Hash())
+}
+
+// A block built for another height does not replace the pending request of the
 // current height, which a later round of this height may still propose.
 func TestRequestForAnotherHeight(t *testing.T) {
 	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: newEmptyBlock(9, common.Hash{1})})
@@ -108,33 +147,100 @@ func TestRequestForAnotherHeight(t *testing.T) {
 	require.Equal(t, current.Hash(), m.pendingRequest.Proposal.Hash())
 }
 
-// The proposer of a new round proposes its pending request.
+// A block that an earlier run built can be posted after the next Start.
+func TestRequestOfEarlierRun(t *testing.T) {
+	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: newEmptyBlock(9, common.Hash{1})})
+	b.run = &run{}
+	m := newTestMachine(b, 10, 0, nil, []common.Address{b.address})
+	stop := runMachine(m)
+	block := newIstanbulBlock(t, b, 10, common.Hash{1})
+	b.eventMux.Post(requestEvent{run: b.run, Proposal: block})
+	b.eventMux.Post(requestEvent{run: &run{executor: &gatedExecutor{}}, Proposal: newIstanbulBlock(t, b, 10, common.Hash{2})})
+	stop()
+	require.Equal(t, block.Hash(), m.pendingRequest.Proposal.Hash())
+}
+
+// The proposer of a new round proposes its pending request. If it has none, or one
+// that turned out to be bad, it asks the worker for a block.
 func TestNewRoundProposesPendingRequest(t *testing.T) {
 	parent := newEmptyBlock(0, common.Hash{})
-	b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: parent})
+	for _, tc := range []struct {
+		name         string
+		pending, bad bool
+	}{
+		{"pending request", true, false},
+		{"no request", false, false},
+		{"bad request", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := newTestBackend(t, &fakeChain{cfg: legacyConfig(), current: parent, badBlocks: tc.bad})
+			validators := []common.Address{b.address}
+			valsetModule := valset_mock.NewMockValsetModule(gomock.NewController(t))
+			valsetModule.EXPECT().GetCouncil(uint64(1)).Return(validators, nil)
+			valsetModule.EXPECT().GetDemotedValidators(uint64(1)).Return(nil, nil)
+			valsetModule.EXPECT().GetCommittee(uint64(1), uint64(1)).Return(validators, nil)
+			valsetModule.EXPECT().GetProposer(uint64(1), uint64(1)).Return(b.address, nil)
+			b.RegisterKaiaxModules(gov_mock.NewMockGovModule(gomock.NewController(t)), valsetModule)
+			m := newTestMachine(b, 1, 0, nil, validators)
+			if tc.pending {
+				m.pendingRequest = &bft.Request{Proposal: newIstanbulBlock(t, b, 1, parent.Hash())}
+			}
+			builds := make(chan struct{}, 1)
+			newSequence := b.SubscribeNewSequence()
+			defer newSequence.Unsubscribe()
+			go func() {
+				for range newSequence.Chan() {
+					builds <- struct{}{}
+				}
+			}()
+			msgs, unsubscribe := captureMessages(b)
+			defer unsubscribe()
+
+			m.startNewRound(common.Big1)
+			defer m.stopTimer()
+			if tc.pending && !tc.bad {
+				require.EqualValues(t, bft.MsgPreprepare, recvMessage(t, b, msgs).Code)
+				require.Empty(t, builds)
+			} else {
+				select {
+				case <-builds:
+				case <-time.After(3 * time.Second):
+					t.Fatal("no request for a block")
+				}
+			}
+			expectNoMessage(t, msgs)
+		})
+	}
+}
+
+// The first round starts with the next chain head if the committee could not be read
+// before. A chain head that was missed is found by the round timer.
+func TestMissedRoundStart(t *testing.T) {
+	chain := &fakeChain{cfg: legacyConfig(), current: newEmptyBlock(0, common.Hash{})}
+	b, _ := newTestBackend(t, chain)
 	validators := []common.Address{b.address}
 	valsetModule := valset_mock.NewMockValsetModule(gomock.NewController(t))
-	valsetModule.EXPECT().GetCouncil(uint64(1)).Return(validators, nil)
-	valsetModule.EXPECT().GetDemotedValidators(uint64(1)).Return(nil, nil)
-	valsetModule.EXPECT().GetCommittee(uint64(1), uint64(1)).Return(validators, nil)
-	valsetModule.EXPECT().GetProposer(uint64(1), uint64(1)).Return(b.address, nil)
+	valsetModule.EXPECT().GetCouncil(gomock.Any()).Return(nil, errNoModule)
+	valsetModule.EXPECT().GetCouncil(gomock.Any()).Return(validators, nil).AnyTimes()
+	valsetModule.EXPECT().GetDemotedValidators(gomock.Any()).Return(nil, nil).AnyTimes()
+	valsetModule.EXPECT().GetCommittee(gomock.Any(), gomock.Any()).Return(validators, nil).AnyTimes()
+	valsetModule.EXPECT().GetProposer(gomock.Any(), gomock.Any()).Return(b.address, nil).AnyTimes()
 	b.RegisterKaiaxModules(gov_mock.NewMockGovModule(gomock.NewController(t)), valsetModule)
-	m := newTestMachine(b, 1, 0, nil, validators)
-	m.pendingRequest = &bft.Request{Proposal: newIstanbulBlock(t, b, 1, parent.Hash())}
-	requests := b.eventMux.Subscribe(requestEvent{})
-	defer requests.Unsubscribe()
-	msgs, unsubscribe := captureMessages(b)
-	defer unsubscribe()
+	m := newMachine(b)
+	defer func() { m.stopTimer() }()
 
-	m.startNewRound(common.Big1)
-	defer m.stopTimer()
-	require.EqualValues(t, bft.MsgPreprepare, recvMessage(t, b, msgs).Code)
-	expectNoMessage(t, msgs)
-	select {
-	case <-requests.Chan():
-		t.Fatal("unexpected request event")
-	default:
-	}
+	m.startNewRound(common.Big0)
+	require.Nil(t, m.sequence)
+	require.ErrorIs(t, m.handleRequest(&bft.Request{Proposal: newEmptyBlock(1, common.Hash{})}), errFutureMessage)
+	m.handleChainHead()
+	require.Equal(t, int64(1), m.sequence.Int64())
+	waiting := b.initSealState(&build{}, newIstanbulBlock(t, b, 1, common.Hash{}))
+
+	chain.current = newIstanbulBlock(t, b, 1, common.Hash{})
+	m.handleTimeout(&bft.View{Sequence: common.Big1, Round: common.Big1})
+	require.Equal(t, int64(2), m.sequence.Int64())
+	require.Zero(t, m.round.Sign())
+	requireReleased(t, waiting)
 }
 
 // A late message or timeout is ignored while the first round could not start.
@@ -257,6 +363,44 @@ func TestWhoSendsWhat(t *testing.T) {
 	}
 }
 
+// A node that waits for a round change joins a later round as soon as f+1 members
+// ask for it, because at least one of them is honest. A node that does not wait
+// joins it when its round times out.
+func TestJoinLaterRound(t *testing.T) {
+	members := []common.Address{{0xaa}, {0xbb}, {0xcc}, {0xdd}}
+	for _, waiting := range []bool{true, false} {
+		t.Run(fmt.Sprintf("waiting=%v", waiting), func(t *testing.T) {
+			chain := &fakeChain{cfg: legacyConfig()}
+			b, _ := newTestBackend(t, chain)
+			chain.current = newIstanbulBlock(t, b, 9, common.Hash{1})
+			useValidators(t, b, members[0], append(members, b.address)...)
+			m := newTestMachine(b, 10, 1, nil, append(members, b.address))
+			defer m.stopTimer()
+			m.waitingForRoundChange, m.f = waiting, 1
+			msgs, unsubscribe := captureMessages(b)
+			defer unsubscribe()
+			round := func() int64 {
+				var sub bft.Subject
+				msg := recvMessage(t, b, msgs)
+				require.Equal(t, uint64(bft.MsgRoundChange), msg.Code)
+				require.NoError(t, msg.Decode(&sub))
+				return sub.View.Round.Int64()
+			}
+
+			for i, member := range members[:2] {
+				require.Equal(t, int64(1), m.round.Int64(), "joined after %d members", i)
+				m.handleRoundChange(subjectMsg(t, bft.MsgRoundChange, member, 10, 5), member)
+			}
+			if !waiting {
+				require.Equal(t, int64(1), m.round.Int64())
+				m.handleTimeout(&bft.View{Sequence: big.NewInt(10), Round: common.Big2})
+			}
+			require.Equal(t, int64(5), round())
+			require.Equal(t, int64(5), m.round.Int64())
+		})
+	}
+}
+
 // A timeout of a height that is already stored does not end the round of the height
 // after it, and a round that has ended does not start again.
 func TestOutdatedRoundStart(t *testing.T) {
@@ -275,6 +419,25 @@ func TestOutdatedRoundStart(t *testing.T) {
 		require.NotNil(t, m.preprepare, "round %d started again", tc.started)
 	}
 	expectNoMessage(t, msgs)
+}
+
+// A message of a later height starts that height if the block before it is stored but
+// its chain head event has not arrived yet.
+func TestFutureMessageStartsStoredHeight(t *testing.T) {
+	member := common.Address{0xaa}
+	chain := &fakeChain{cfg: legacyConfig()}
+	b, _ := newTestBackend(t, chain)
+	chain.current = newIstanbulBlock(t, b, 9, common.Hash{1})
+	useValidators(t, b, member, b.address, member)
+	m := newTestMachine(b, 10, 0, nil, []common.Address{b.address, member})
+	defer m.stopTimer()
+
+	vote := subjectMsg(t, bft.MsgPrepare, member, 11, 0)
+	require.ErrorIs(t, m.handleCheckedMsg(vote, member), errFutureMessage)
+	require.Equal(t, int64(10), m.sequence.Int64())
+	chain.current = newIstanbulBlock(t, b, 10, common.Hash{1})
+	require.ErrorIs(t, m.handleCheckedMsg(vote, member), errFutureMessage)
+	require.Equal(t, int64(11), m.sequence.Int64())
 }
 
 // Before the Permissionless fork, a node that locked a block commits to it again in
