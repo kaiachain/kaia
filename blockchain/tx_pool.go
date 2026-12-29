@@ -1584,8 +1584,8 @@ func (pool *TxPool) checkAndAddTxs(txs []*types.Transaction, local bool) []error
 
 // addTx enqueues a single transaction into the pool if it is valid.
 func (pool *TxPool) addTx(tx *types.Transaction, local bool) error {
-	// RPC latency path: recover sender synchronously, skipping the async queue.
-	if !pool.warmFromKnownTx(tx) {
+	// Recover the sender before taking the lock, but not for an oversized signature list.
+	if !pool.warmFromKnownTx(tx) && tx.ValidateSignatureListLength() == nil {
 		cacheSender(pool.signer, tx)
 	}
 
@@ -1613,7 +1613,7 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local bool) []error {
 			toRecover = append(toRecover, tx)
 		}
 	}
-	senderCacher.recover(pool.signer, toRecover)
+	pool.recoverSenders(toRecover)
 
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
@@ -1634,6 +1634,8 @@ func (pool *TxPool) recoverSenders(txs []*types.Transaction) {
 	senderCacher.recover(pool.signer, validTxs)
 }
 
+// warmFromKnownTx copies the sender from the copy of tx that the pool has, and
+// reports whether there is one.
 func (pool *TxPool) warmFromKnownTx(tx *types.Transaction) bool {
 	known := pool.Get(tx.Hash())
 	if known == nil {
