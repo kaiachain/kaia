@@ -600,7 +600,7 @@ func (sb *backend) executeBlock(submitID uint64, txs *types.TransactionsByPriceA
 		return nil, nil
 	}
 
-	executor := sb.executor.Clone()
+	executor := sb.executor
 	if err := executor.ResetWithState(statedb, header); err != nil {
 		return nil, err
 	}
