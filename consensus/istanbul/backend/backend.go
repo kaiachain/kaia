@@ -137,7 +137,9 @@ type backend struct {
 	isRestoringSnapshots atomic.Bool
 
 	// Executor for transaction execution
-	executor consensus.Executor
+	executor     consensus.Executor
+	executeMu    sync.Mutex    // held while a block is executed and finalized
+	lastSubmitID atomic.Uint64 // ID of the latest SubmitTransactions call
 }
 
 func (sb *backend) Sealer() *istanbul.IstanbulSealer {
@@ -517,6 +519,7 @@ func (sb *backend) HasBadProposal(hash common.Hash) bool {
 // In Kaia-BFT: consensus + execute in parallel → committed → send result
 func (sb *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux) (finalizeCh <-chan *consensus.ExecutionResult) {
 	resultCh := make(chan *consensus.ExecutionResult, 1)
+	submitID := sb.lastSubmitID.Add(1)
 
 	go func() {
 		defer func() {
@@ -542,30 +545,12 @@ func (sb *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, st
 			return
 		}
 
-		// Reset executor with current state and header
-		if err := sb.executor.ResetWithState(statedb, header); err != nil {
+		result, err := sb.executeBlock(submitID, txs, statedb, header, mux)
+		if err != nil || result == nil {
 			resultCh <- nil
 			return
 		}
-
-		// Execute transactions
-		executeStart := time.Now()
-		result, err := sb.executor.Execute(txs, mux)
-		if err != nil {
-			resultCh <- nil
-			return
-		}
-		result.ExecuteTime = time.Since(executeStart)
-
-		// Finalize the block
-		finalizeStart := time.Now()
-		block, err := sb.executor.FinalizeState(result)
-		if err != nil {
-			resultCh <- nil
-			return
-		}
-		result.FinalizeTime = time.Since(finalizeStart)
-		result.Block = block
+		block := result.Block
 
 		// Log block preparation completion (all validators log this, before seal)
 		logger.Info("Prepared new block",
@@ -602,6 +587,47 @@ func (sb *backend) SubmitTransactions(txs *types.TransactionsByPriceAndNonce, st
 	}()
 
 	return resultCh
+}
+
+// executeBlock executes txs and finalizes the block. Blocks are executed one at a time.
+// It returns nil if a newer submission arrived before the block was finalized.
+func (sb *backend) executeBlock(submitID uint64, txs *types.TransactionsByPriceAndNonce, statedb *state.StateDB, header *types.Header, mux *event.TypeMux) (*consensus.ExecutionResult, error) {
+	sb.executeMu.Lock()
+	defer sb.executeMu.Unlock()
+
+	if submitID != sb.lastSubmitID.Load() {
+		logger.Debug("Skipped block preparation replaced by a newer one", "number", header.Number)
+		return nil, nil
+	}
+
+	executor := sb.executor.Clone()
+	if err := executor.ResetWithState(statedb, header); err != nil {
+		return nil, err
+	}
+
+	// Execute transactions
+	executeStart := time.Now()
+	result, err := executor.Execute(txs, mux)
+	if err != nil {
+		return nil, err
+	}
+	result.ExecuteTime = time.Since(executeStart)
+
+	// Finalize the block
+	finalizeStart := time.Now()
+	block, err := executor.FinalizeState(result)
+	if err != nil {
+		return nil, err
+	}
+	result.FinalizeTime = time.Since(finalizeStart)
+	result.Block = block
+
+	// The worker receives only the result of the latest submission, so an older block must not be sealed.
+	if submitID != sb.lastSubmitID.Load() {
+		logger.Debug("Discarded prepared block replaced by a newer one", "number", header.Number)
+		return nil, nil
+	}
+	return result, nil
 }
 
 // SubscribeNewSequence subscribes to new sequence events.
