@@ -1403,7 +1403,7 @@ func (bc *BlockChain) writeStateTrie(block *types.Block, state *state.StateDB) e
 	}
 	number := block.NumberU64()
 	trieDB := bc.stateCache.TrieDB()
-	written, err := trieDB.CommitState(root, number, bc.mustWriteState(number))
+	written, err := trieDB.CommitState(root, number, bc.isStateWriteRequired(number))
 	if err != nil {
 		return err
 	}
@@ -1429,9 +1429,9 @@ func (bc *BlockChain) RUnlockGCCachedNode() {
 	bc.stateCache.RUnlockGCCachedNode()
 }
 
-// mustWriteState returns whether the state of the block has to be written to
+// isStateWriteRequired returns whether the state of the block has to be written to
 // disk regardless of the retention of the trie database.
-func (bc *BlockChain) mustWriteState(blockNum uint64) bool {
+func (bc *BlockChain) isStateWriteRequired(blockNum uint64) bool {
 	if bc.prepareStateMigration {
 		return true
 	}

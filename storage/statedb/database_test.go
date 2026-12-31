@@ -219,6 +219,19 @@ func TestDatabase_CommitState(t *testing.T) {
 	}
 }
 
+// TestDatabase_CommitState_CacheSize tests that the nodes in memory are written
+// to disk once they exceed CacheSize, even if the state is not.
+func TestDatabase_CommitState_CacheSize(t *testing.T) {
+	db := NewDatabase(database.NewMemoryDBManager())
+	db.Start(RetentionConfig{CacheSize: 0, BlockInterval: 128, TriesInMemory: 128})
+	defer db.Stop(1)
+
+	root, written := commitTestState(t, db, common.Hash{}, 1, false)
+	assert.False(t, written)
+	assert.True(t, db.DoesExistNodeInPersistent(root.ExtendZero()))
+	assert.Empty(t, db.Nodes())
+}
+
 // TestDatabase_CommitState_LivePruning tests that the nodes a state made
 // obsolete are deleted from disk after the retention.
 func TestDatabase_CommitState_LivePruning(t *testing.T) {
