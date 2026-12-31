@@ -1623,6 +1623,40 @@ func TestStatePruning(t *testing.T) {
 	blockchain.Stop()
 }
 
+// TestStateRetention tests which states BlockChain has written to disk: the one
+// of a staking update block on import, and the ones of the head and of the
+// snapshot base on Stop.
+func TestStateRetention(t *testing.T) {
+	config := params.TestKaiaConfig("permissionless")
+	config.Governance.Reward.StakingUpdateInterval = 2
+	gspec := &Genesis{Config: config, Alloc: GenesisAlloc{benchRootAddr: {Balance: benchRootFunds}}}
+
+	// GenerateChain writes every state to its database, so give it another one.
+	genDB, db := database.NewMemoryDBManager(), database.NewMemoryDBManager()
+	blocks, _ := GenerateChain(config, gspec.MustCommit(genDB), faker.NewFaker(), genDB, 3, genValueTx(0))
+	gspec.MustCommit(db)
+
+	chain, err := NewBlockChain(db, nil, config, faker.NewFaker(), vm.Config{})
+	require.NoError(t, err)
+	_, err = chain.InsertChain(blocks[:1])
+	require.NoError(t, err)
+	require.NoError(t, chain.snaps.Cap(blocks[0].Root(), 0)) // make block 1 the snapshot base
+	_, err = chain.InsertChain(blocks[1:])
+	require.NoError(t, err)
+
+	onDisk := func(block *types.Block) bool {
+		_, err := chain.StateAtWithPersistent(block.Root())
+		return err == nil
+	}
+	assert.False(t, onDisk(blocks[0]))
+	assert.True(t, onDisk(blocks[1]), "staking update block")
+	assert.False(t, onDisk(blocks[2]))
+
+	chain.Stop()
+	assert.True(t, onDisk(blocks[0]), "snapshot base")
+	assert.True(t, onDisk(blocks[2]), "head")
+}
+
 // TODO-Kaia-FailedTest Failed test. Enable this later.
 /*
 // Tests that doing large reorgs works even if the state associated with the
