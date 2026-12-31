@@ -27,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 // DebugNodeAPI is the collection of debugging related API methods exposed over
@@ -72,35 +72,37 @@ func (api *DebugNodeAPI) Metrics(raw bool) (map[string]interface{}, error) {
 		// Fill the counter with the metric details, formatting if requested
 		if raw {
 			switch metric := metric.(type) {
-			case metrics.Counter:
+			case *metrics.Counter:
 				root[name] = map[string]interface{}{
 					"Overall": float64(metric.Count()),
 				}
 
-			case metrics.Meter:
+			case *metrics.Meter:
+				sample := metric.Snapshot()
 				root[name] = map[string]interface{}{
-					"AvgRate01Min": metric.Rate1(),
-					"AvgRate05Min": metric.Rate5(),
-					"AvgRate15Min": metric.Rate15(),
-					"MeanRate":     metric.RateMean(),
-					"Overall":      float64(metric.Count()),
+					"AvgRate01Min": sample.Rate1(),
+					"AvgRate05Min": sample.Rate5(),
+					"AvgRate15Min": sample.Rate15(),
+					"MeanRate":     sample.RateMean(),
+					"Overall":      float64(sample.Count()),
 				}
 
-			case metrics.Timer:
+			case *metrics.Timer:
+				sample := metric.Snapshot()
 				root[name] = map[string]interface{}{
-					"AvgRate01Min": metric.Rate1(),
-					"AvgRate05Min": metric.Rate5(),
-					"AvgRate15Min": metric.Rate15(),
-					"MeanRate":     metric.RateMean(),
-					"Mean":         metric.Mean(),
-					"StdDev":       metric.StdDev(),
-					"Overall":      float64(metric.Count()),
+					"AvgRate01Min": sample.Rate1(),
+					"AvgRate05Min": sample.Rate5(),
+					"AvgRate15Min": sample.Rate15(),
+					"MeanRate":     sample.RateMean(),
+					"Mean":         sample.Mean(),
+					"StdDev":       sample.StdDev(),
+					"Overall":      float64(sample.Count()),
 					"Percentiles": map[string]interface{}{
-						"5":  metric.Percentile(0.05),
-						"20": metric.Percentile(0.2),
-						"50": metric.Percentile(0.5),
-						"80": metric.Percentile(0.8),
-						"95": metric.Percentile(0.95),
+						"5":  sample.Percentile(0.05),
+						"20": sample.Percentile(0.2),
+						"50": sample.Percentile(0.5),
+						"80": sample.Percentile(0.8),
+						"95": sample.Percentile(0.95),
 					},
 				}
 
@@ -109,33 +111,35 @@ func (api *DebugNodeAPI) Metrics(raw bool) (map[string]interface{}, error) {
 			}
 		} else {
 			switch metric := metric.(type) {
-			case metrics.Counter:
+			case *metrics.Counter:
 				root[name] = map[string]interface{}{
 					"Overall": float64(metric.Count()),
 				}
 
-			case metrics.Meter:
+			case *metrics.Meter:
+				sample := metric.Snapshot()
 				root[name] = map[string]interface{}{
-					"Avg01Min": format(metric.Rate1()*60, metric.Rate1()),
-					"Avg05Min": format(metric.Rate5()*300, metric.Rate5()),
-					"Avg15Min": format(metric.Rate15()*900, metric.Rate15()),
-					"Overall":  format(float64(metric.Count()), metric.RateMean()),
+					"Avg01Min": format(sample.Rate1()*60, sample.Rate1()),
+					"Avg05Min": format(sample.Rate5()*300, sample.Rate5()),
+					"Avg15Min": format(sample.Rate15()*900, sample.Rate15()),
+					"Overall":  format(float64(sample.Count()), sample.RateMean()),
 				}
 
-			case metrics.Timer:
+			case *metrics.Timer:
+				sample := metric.Snapshot()
 				root[name] = map[string]interface{}{
-					"Avg01Min": format(metric.Rate1()*60, metric.Rate1()),
-					"Avg05Min": format(metric.Rate5()*300, metric.Rate5()),
-					"Avg15Min": format(metric.Rate15()*900, metric.Rate15()),
-					"Overall":  format(float64(metric.Count()), metric.RateMean()),
-					"Maximum":  time.Duration(metric.Max()).String(),
-					"Minimum":  time.Duration(metric.Min()).String(),
+					"Avg01Min": format(sample.Rate1()*60, sample.Rate1()),
+					"Avg05Min": format(sample.Rate5()*300, sample.Rate5()),
+					"Avg15Min": format(sample.Rate15()*900, sample.Rate15()),
+					"Overall":  format(float64(sample.Count()), sample.RateMean()),
+					"Maximum":  time.Duration(sample.Max()).String(),
+					"Minimum":  time.Duration(sample.Min()).String(),
 					"Percentiles": map[string]interface{}{
-						"5":  time.Duration(metric.Percentile(0.05)).String(),
-						"20": time.Duration(metric.Percentile(0.2)).String(),
-						"50": time.Duration(metric.Percentile(0.5)).String(),
-						"80": time.Duration(metric.Percentile(0.8)).String(),
-						"95": time.Duration(metric.Percentile(0.95)).String(),
+						"5":  time.Duration(sample.Percentile(0.05)).String(),
+						"20": time.Duration(sample.Percentile(0.2)).String(),
+						"50": time.Duration(sample.Percentile(0.5)).String(),
+						"80": time.Duration(sample.Percentile(0.8)).String(),
+						"95": time.Duration(sample.Percentile(0.95)).String(),
 					},
 				}
 

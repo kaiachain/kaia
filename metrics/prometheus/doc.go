@@ -14,5 +14,5 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the klaytn library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package prometheusmetrics implements go-metrics library which will post to the prometheus client registry.
+// Package prometheusmetrics publishes sampled Kaia node metrics through the Prometheus Go client.
 package prometheusmetrics

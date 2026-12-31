@@ -23,7 +23,7 @@
 package blockchain
 
 import (
-	"github.com/rcrowley/go-metrics"
+	"github.com/kaiachain/kaia/metrics"
 )
 
 var (

@@ -27,10 +27,9 @@ import (
 	"time"
 
 	"github.com/kaiachain/kaia/log"
-	kaiametrics "github.com/kaiachain/kaia/metrics"
+	"github.com/kaiachain/kaia/metrics"
 	metricutils "github.com/kaiachain/kaia/metrics/utils"
 	"github.com/linxGnu/grocksdb"
-	"github.com/rcrowley/go-metrics"
 )
 
 func filterPolicyStrToNative(t string) *grocksdb.NativeFilterPolicy {
@@ -73,10 +72,10 @@ type rocksDB struct {
 	ro *grocksdb.ReadOptions
 
 	quitCh          chan struct{}
-	metrics         []metrics.Meter
-	getTimer        kaiametrics.HybridTimer
-	putTimer        kaiametrics.HybridTimer
-	batchWriteTimer kaiametrics.HybridTimer
+	metrics         []*metrics.Meter
+	getTimer        metrics.HybridTimer
+	putTimer        metrics.HybridTimer
+	batchWriteTimer metrics.HybridTimer
 
 	prefix string
 	logger log.Logger
@@ -297,7 +296,7 @@ func (db *rocksDB) Close() {
 	db.logger.Info("RocksDB is closed")
 }
 
-func (db *rocksDB) updateMeter(name string, meter metrics.Meter) {
+func (db *rocksDB) updateMeter(name string, meter *metrics.Meter) {
 	v, s := db.db.GetIntProperty(name)
 	if s {
 		meter.Mark(int64(v))
@@ -313,12 +312,12 @@ func (db *rocksDB) Meter(prefix string) {
 		name := strings.ReplaceAll(splited[1], "-", "/")
 		db.metrics = append(db.metrics, metrics.NewRegisteredMeter(prefix+name, nil))
 	}
-	db.getTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"get/time", nil)
-	db.putTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"put/time", nil)
-	db.batchWriteTimer = kaiametrics.NewRegisteredHybridTimer(prefix+"batchwrite/time", nil)
+	db.getTimer = metrics.NewRegisteredHybridTimer(prefix+"get/time", nil)
+	db.putTimer = metrics.NewRegisteredHybridTimer(prefix+"put/time", nil)
+	db.batchWriteTimer = metrics.NewRegisteredHybridTimer(prefix+"batchwrite/time", nil)
 
 	// Short circuit metering if the metrics system is disabled
-	// Above meters are initialized by NilMeter if metricutils.Enabled == false
+	// The meters above are registered either way; without metrics the collector below is not started.
 	if !metricutils.Enabled || db.config.DisableMetrics {
 		return
 	}
