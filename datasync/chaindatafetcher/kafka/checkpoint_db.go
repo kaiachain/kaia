@@ -19,11 +19,14 @@
 package kafka
 
 import (
+	"encoding/binary"
+
+	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/storage/database"
 )
 
 type CheckpointDB struct {
-	manager database.DBManager
+	table *database.Table
 }
 
 func NewCheckpointDB() *CheckpointDB {
@@ -31,18 +34,29 @@ func NewCheckpointDB() *CheckpointDB {
 }
 
 func (db *CheckpointDB) ReadCheckpoint() (int64, error) {
-	checkpoint, err := db.manager.ReadChainDataFetcherCheckpoint()
-	return int64(checkpoint), err
+	data, err := db.table.Get(nil)
+	if database.IsNotFound(err) {
+		return 0, nil
+	} else if err != nil {
+		return 0, err
+	}
+	if len(data) != 8 {
+		logger.Warn("the returned error is nil, but the data is wrong", "len(data)", len(data))
+		return 0, nil
+	}
+	return int64(binary.BigEndian.Uint64(data)), nil
 }
 
 func (db *CheckpointDB) WriteCheckpoint(checkpoint int64) error {
-	db.manager.WriteChainDataFetcherCheckpoint(uint64(checkpoint))
+	if err := db.table.Put(nil, common.Int64ToByteBigEndian(uint64(checkpoint))); err != nil {
+		logger.Crit("Failed to wrtie chaindata fetcher checkpoint", "err", err)
+	}
 	return nil
 }
 
 func (db *CheckpointDB) SetComponent(component interface{}) {
 	switch c := component.(type) {
 	case database.DBManager:
-		db.manager = c
+		db.table = c.Table(database.ChaindatafetcherCheckpoint)
 	}
 }

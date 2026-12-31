@@ -41,12 +41,6 @@ var (
 	errInvalidBlockNumber = errors.New("invalid block number")
 )
 
-//go:generate mockgen -destination=./mocks/anchordb_mock.go -package=mocks github.com/kaiachain/kaia/node/sc/kas AnchorDB
-type AnchorDB interface {
-	WriteAnchoredBlockNumber(blockNum uint64)
-	ReadAnchoredBlockNumber() uint64
-}
-
 //go:generate mockgen -destination=./mocks/blockchain_mock.go -package=mocks github.com/kaiachain/kaia/node/sc/kas BlockChain
 type BlockChain interface {
 	GetBlockByNumber(number uint64) *types.Block
@@ -59,15 +53,13 @@ type HTTPClient interface {
 
 type Anchor struct {
 	kasConfig *KASConfig
-	db        AnchorDB
 	bc        BlockChain
 	client    HTTPClient
 }
 
-func NewKASAnchor(kasConfig *KASConfig, db AnchorDB, bc BlockChain) *Anchor {
+func NewKASAnchor(kasConfig *KASConfig, bc BlockChain) *Anchor {
 	return &Anchor{
 		kasConfig: kasConfig,
-		db:        db,
 		bc:        bc,
 		client:    &http.Client{},
 	}

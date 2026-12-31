@@ -343,7 +343,7 @@ func (sb *SubBridge) SetComponents(components []interface{}) {
 				AnchorPeriod:   sb.config.KASAnchorPeriod,
 				RequestTimeout: sb.config.KASAnchorRequestTimeout,
 			}
-			sb.kasAnchor = kas.NewKASAnchor(kasConfig, sb.chainDB, v)
+			sb.kasAnchor = kas.NewKASAnchor(kasConfig, v)
 
 			// event from core-service
 			sb.chainSub = sb.blockchain.SubscribeChainEvent(sb.chainCh)

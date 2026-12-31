@@ -16,7 +16,7 @@
 // along with the klaytn library. If not, see <http://www.gnu.org/licenses/>.
 // Modified and improved for the Kaia development.
 
-package database
+package sc
 
 import (
 	"math/big"
@@ -25,6 +25,7 @@ import (
 
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
+	"github.com/kaiachain/kaia/storage/database"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -37,78 +38,52 @@ func TestChildChainData_ReadAndWrite_ChildChainTxHash(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	dbc := &DBConfig{Dir: dir, DBType: LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
-	dbm := NewDBManager(dbc)
+	dbc := &database.DBConfig{Dir: dir, DBType: database.LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
+	dbm := database.NewDBManager(dbc)
 	defer dbm.Close()
 
 	ccBlockHash := common.HexToHash("0x0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e")
 	ccTxHash := common.HexToHash("0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f")
 
 	// Before writing the data into DB, nil should be returned.
-	ccTxHashFromDB := dbm.ConvertChildChainBlockHashToParentChainTxHash(ccBlockHash)
+	ccTxHashFromDB := readHash(dbm.Table(database.ChildChainTxHashes), ccBlockHash.Bytes())
 	assert.Equal(t, common.Hash{}, ccTxHashFromDB)
 
 	// After writing the data into DB, data should be returned.
-	dbm.WriteChildChainTxHash(ccBlockHash, ccTxHash)
-	ccTxHashFromDB = dbm.ConvertChildChainBlockHashToParentChainTxHash(ccBlockHash)
+	writeHash(dbm.Table(database.ChildChainTxHashes), ccBlockHash.Bytes(), ccTxHash)
+	ccTxHashFromDB = readHash(dbm.Table(database.ChildChainTxHashes), ccBlockHash.Bytes())
 	assert.NotNil(t, ccTxHashFromDB)
 	assert.Equal(t, ccTxHash, ccTxHashFromDB)
 
 	ccBlockHashFake := common.HexToHash("0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a")
 	// Invalid information should not return the data.
-	ccTxHashFromDB = dbm.ConvertChildChainBlockHashToParentChainTxHash(ccBlockHashFake)
+	ccTxHashFromDB = readHash(dbm.Table(database.ChildChainTxHashes), ccBlockHashFake.Bytes())
 	assert.Equal(t, common.Hash{}, ccTxHashFromDB)
 }
 
-func TestLastIndexedBlockData_ReadAndWrite_AnchoredBlockNumber(t *testing.T) {
+func TestChildChainData_ReadAndWrite_LastIndexedBlockNumber(t *testing.T) {
 	dir, err := os.MkdirTemp("", testDirPat)
 	if err != nil {
 		t.Fatalf("cannot create temporary directory: %v", err)
 	}
 	defer os.RemoveAll(dir)
 
-	dbc := &DBConfig{Dir: dir, DBType: LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
-	dbm := NewDBManager(dbc)
+	dbc := &database.DBConfig{Dir: dir, DBType: database.LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
+	dbm := database.NewDBManager(dbc)
 	defer dbm.Close()
 
 	blockNum := uint64(123)
 
-	blockNumFromDB := dbm.GetLastIndexedBlockNumber()
+	blockNumFromDB := readNumber(dbm.Table(database.LastIndexedBlock))
 	assert.Equal(t, uint64(0), blockNumFromDB)
 
-	dbm.WriteLastIndexedBlockNumber(blockNum)
-	blockNumFromDB = dbm.GetLastIndexedBlockNumber()
+	writeNumber(dbm.Table(database.LastIndexedBlock), blockNum)
+	blockNumFromDB = readNumber(dbm.Table(database.LastIndexedBlock))
 	assert.Equal(t, blockNum, blockNumFromDB)
 
 	newBlockNum := uint64(321)
-	dbm.WriteLastIndexedBlockNumber(newBlockNum)
-	blockNumFromDB = dbm.GetLastIndexedBlockNumber()
-	assert.Equal(t, newBlockNum, blockNumFromDB)
-}
-
-func TestChildChainData_ReadAndWrite_AnchoredBlockNumber(t *testing.T) {
-	dir, err := os.MkdirTemp("", testDirPat)
-	if err != nil {
-		t.Fatalf("cannot create temporary directory: %v", err)
-	}
-	defer os.RemoveAll(dir)
-
-	dbc := &DBConfig{Dir: dir, DBType: LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
-	dbm := NewDBManager(dbc)
-	defer dbm.Close()
-
-	blockNum := uint64(123)
-
-	blockNumFromDB := dbm.ReadAnchoredBlockNumber()
-	assert.Equal(t, uint64(0), blockNumFromDB)
-
-	dbm.WriteAnchoredBlockNumber(blockNum)
-	blockNumFromDB = dbm.ReadAnchoredBlockNumber()
-	assert.Equal(t, blockNum, blockNumFromDB)
-
-	newBlockNum := uint64(321)
-	dbm.WriteAnchoredBlockNumber(newBlockNum)
-	blockNumFromDB = dbm.ReadAnchoredBlockNumber()
+	writeNumber(dbm.Table(database.LastIndexedBlock), newBlockNum)
+	blockNumFromDB = readNumber(dbm.Table(database.LastIndexedBlock))
 	assert.Equal(t, newBlockNum, blockNumFromDB)
 }
 
@@ -119,8 +94,8 @@ func TestChildChainData_ReadAndWrite_ReceiptFromParentChain(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	dbc := &DBConfig{Dir: dir, DBType: LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
-	dbm := NewDBManager(dbc)
+	dbc := &database.DBConfig{Dir: dir, DBType: database.LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
+	dbm := database.NewDBManager(dbc)
 	defer dbm.Close()
 
 	blockHash := common.HexToHash("0x0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e")
@@ -129,18 +104,18 @@ func TestChildChainData_ReadAndWrite_ReceiptFromParentChain(t *testing.T) {
 	rct.GasUsed = uint64(12345)
 	rct.Status = types.ReceiptStatusSuccessful
 
-	rctFromDB := dbm.ReadReceiptFromParentChain(blockHash)
+	rctFromDB := readReceiptFromParentChain(dbm.Table(database.ReceiptsFromParentChain), blockHash)
 	assert.Nil(t, rctFromDB)
 
-	dbm.WriteReceiptFromParentChain(blockHash, rct)
-	rctFromDB = dbm.ReadReceiptFromParentChain(blockHash)
+	writeReceiptFromParentChain(dbm.Table(database.ReceiptsFromParentChain), blockHash, rct)
+	rctFromDB = readReceiptFromParentChain(dbm.Table(database.ReceiptsFromParentChain), blockHash)
 
 	assert.Equal(t, rct.Status, rctFromDB.Status)
 	assert.Equal(t, rct.GasUsed, rctFromDB.GasUsed)
 	assert.Equal(t, rct.TxHash, rctFromDB.TxHash)
 
 	newBlockHash := common.HexToHash("0x0f0f0e0e0e0e0e0e0e0e0e0e0e0e0f0f")
-	rctFromDB = dbm.ReadReceiptFromParentChain(newBlockHash)
+	rctFromDB = readReceiptFromParentChain(dbm.Table(database.ReceiptsFromParentChain), newBlockHash)
 	assert.Nil(t, rctFromDB)
 }
 
@@ -151,27 +126,53 @@ func TestChildChainData_ReadAndWrite_ValueTransferTxHash(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	dbc := &DBConfig{Dir: dir, DBType: LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
-	dbm := NewDBManager(dbc)
+	dbc := &database.DBConfig{Dir: dir, DBType: database.LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
+	dbm := database.NewDBManager(dbc)
 	defer dbm.Close()
 
 	rTxHash := common.HexToHash("0x0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e")
 	hTxHash := common.HexToHash("0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f")
 
 	// Before writing the data into DB, nil should be returned.
-	hTxHashFromDB := dbm.ReadHandleTxHashFromRequestTxHash(rTxHash)
+	hTxHashFromDB := readHash(dbm.Table(database.HandleTxHashes), rTxHash.Bytes())
 	assert.Equal(t, common.Hash{}, hTxHashFromDB)
 
 	// After writing the data into DB, data should be returned.
-	dbm.WriteHandleTxHashFromRequestTxHash(rTxHash, hTxHash)
-	hTxHashFromDB = dbm.ReadHandleTxHashFromRequestTxHash(rTxHash)
+	writeHash(dbm.Table(database.HandleTxHashes), rTxHash.Bytes(), hTxHash)
+	hTxHashFromDB = readHash(dbm.Table(database.HandleTxHashes), rTxHash.Bytes())
 	assert.NotNil(t, hTxHashFromDB)
 	assert.Equal(t, hTxHash, hTxHashFromDB)
 
 	ccBlockHashFake := common.HexToHash("0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a")
 	// Invalid information should not return the data.
-	hTxHashFromDB = dbm.ReadHandleTxHashFromRequestTxHash(ccBlockHashFake)
+	hTxHashFromDB = readHash(dbm.Table(database.HandleTxHashes), ccBlockHashFake.Bytes())
 	assert.Equal(t, common.Hash{}, hTxHashFromDB)
+}
+
+func TestChildChainData_ReadAndWrite_AnchoredBlockNumber(t *testing.T) {
+	dir, err := os.MkdirTemp("", testDirPat)
+	if err != nil {
+		t.Fatalf("cannot create temporary directory: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	dbc := &database.DBConfig{Dir: dir, DBType: database.LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
+	dbm := database.NewDBManager(dbc)
+	defer dbm.Close()
+
+	blockNum := uint64(123)
+
+	blockNumFromDB := readNumber(dbm.Table(database.AnchoredBlock))
+	assert.Equal(t, uint64(0), blockNumFromDB)
+
+	writeNumber(dbm.Table(database.AnchoredBlock), blockNum)
+	blockNumFromDB = readNumber(dbm.Table(database.AnchoredBlock))
+	assert.Equal(t, blockNum, blockNumFromDB)
+
+	newBlockNum := uint64(321)
+	writeNumber(dbm.Table(database.AnchoredBlock), newBlockNum)
+	blockNumFromDB = readNumber(dbm.Table(database.AnchoredBlock))
+	assert.Equal(t, newBlockNum, blockNumFromDB)
 }
 
 func TestChildChainData_ReadAndWrite_OperatorFeePayer(t *testing.T) {
@@ -184,41 +185,41 @@ func TestChildChainData_ReadAndWrite_OperatorFeePayer(t *testing.T) {
 	firstAddr := common.HexToAddress("0x1")
 	secondAddr := common.HexToAddress("0x2")
 
-	dbc := &DBConfig{Dir: dir, DBType: LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
-	dbm := NewDBManager(dbc)
+	dbc := &database.DBConfig{Dir: dir, DBType: database.LevelDB, LevelDBCacheSize: 32, PebbleDBCacheSize: 32, OpenFilesLimit: 32}
+	dbm := database.NewDBManager(dbc)
 	defer dbm.Close()
 
 	// check initial value
 	{
-		feePayer := dbm.ReadParentOperatorFeePayer()
+		feePayer := readAddress(dbm.Table(database.ParentOperatorFeePayer))
 		assert.Equal(t, common.Address{}, feePayer)
 	}
 	{
-		feePayer := dbm.ReadChildOperatorFeePayer()
+		feePayer := readAddress(dbm.Table(database.ChildOperatorFeePayer))
 		assert.Equal(t, common.Address{}, feePayer)
 	}
 
 	// check write/read
 	{
-		dbm.WriteParentOperatorFeePayer(firstAddr)
-		feePayer := dbm.ReadParentOperatorFeePayer()
+		writeAddress(dbm.Table(database.ParentOperatorFeePayer), firstAddr)
+		feePayer := readAddress(dbm.Table(database.ParentOperatorFeePayer))
 		assert.Equal(t, firstAddr, feePayer)
 	}
 	{
-		dbm.WriteChildOperatorFeePayer(secondAddr)
-		feePayer := dbm.ReadChildOperatorFeePayer()
+		writeAddress(dbm.Table(database.ChildOperatorFeePayer), secondAddr)
+		feePayer := readAddress(dbm.Table(database.ChildOperatorFeePayer))
 		assert.Equal(t, secondAddr, feePayer)
 	}
 
 	// check write zero address and read
 	{
-		dbm.WriteParentOperatorFeePayer(common.Address{})
-		feePayer := dbm.ReadParentOperatorFeePayer()
+		writeAddress(dbm.Table(database.ParentOperatorFeePayer), common.Address{})
+		feePayer := readAddress(dbm.Table(database.ParentOperatorFeePayer))
 		assert.Equal(t, common.Address{}, feePayer)
 	}
 	{
-		dbm.WriteChildOperatorFeePayer(common.Address{})
-		feePayer := dbm.ReadChildOperatorFeePayer()
+		writeAddress(dbm.Table(database.ChildOperatorFeePayer), common.Address{})
+		feePayer := readAddress(dbm.Table(database.ChildOperatorFeePayer))
 		assert.Equal(t, common.Address{}, feePayer)
 	}
 }

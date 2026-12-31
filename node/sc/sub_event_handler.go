@@ -24,6 +24,7 @@ import (
 
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/common"
+	"github.com/kaiachain/kaia/storage/database"
 )
 
 var ErrGetServiceChainPHInCCEH = errors.New("ServiceChainPH isn't set in ChildChainEventHandler")
@@ -109,5 +110,5 @@ func (cce *ChildChainEventHandler) ProcessHandleEvent(ev *HandleValueTransferEve
 // AnchoringData, with the key made with given child chain block hash.
 // Index is built when child chain indexing is enabled.
 func (cce *ChildChainEventHandler) ConvertChildChainBlockHashToParentChainTxHash(scBlockHash common.Hash) common.Hash {
-	return cce.subbridge.chainDB.ConvertChildChainBlockHashToParentChainTxHash(scBlockHash)
+	return readHash(cce.subbridge.chainDB.Table(database.ChildChainTxHashes), scBlockHash.Bytes())
 }

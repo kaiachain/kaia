@@ -54,3 +54,16 @@ func TestCheckpointDB_ReadCheckpoint(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, expected2, actual2)
 }
+
+// TestCheckpointDB_OtherLength checks that a value of another length reads as
+// no checkpoint.
+func TestCheckpointDB_OtherLength(t *testing.T) {
+	testDB := database.NewMemoryDBManager()
+	db := NewCheckpointDB()
+	db.SetComponent(testDB)
+
+	assert.NoError(t, testDB.Table(database.ChaindatafetcherCheckpoint).Put(nil, []byte{1}))
+	checkpoint, err := db.ReadCheckpoint()
+	assert.NoError(t, err)
+	assert.Equal(t, int64(0), checkpoint)
+}

@@ -73,7 +73,7 @@ func _TestExampleSendRequest(t *testing.T) {
 		AnchorPeriod: 1,
 	}
 
-	kasAnchor := NewKASAnchor(kasConfig, nil, nil)
+	kasAnchor := NewKASAnchor(kasConfig, nil)
 
 	payload := dataToPayload(anchorData)
 	res, err := kasAnchor.sendRequest(payload)
@@ -87,7 +87,7 @@ func _TestExampleSendRequest(t *testing.T) {
 
 func TestSendRequest(t *testing.T) {
 	config := KASConfig{}
-	anchor := NewKASAnchor(&config, nil, nil)
+	anchor := NewKASAnchor(&config, nil)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	m := mocks.NewMockHTTPClient(ctrl)
@@ -148,7 +148,7 @@ func testBlockToAnchoringDataInternalType0(t *testing.T, period uint64) {
 	defer ctrl.Finish()
 	bc := mocks.NewMockBlockChain(ctrl)
 
-	anchor := NewKASAnchor(&config, nil, bc)
+	anchor := NewKASAnchor(&config, bc)
 	testBlkN := uint64(100)
 	pastCnt := [100]uint64{}
 	txCnt := uint64(0)

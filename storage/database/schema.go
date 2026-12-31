@@ -48,9 +48,6 @@ var (
 	headFastBlockKey       = []byte("LastFast")
 	headFastBlockBackupKey = []byte("LastFastBackup")
 
-	// fastTrieProgressKey tracks the number of trie entries imported during fast sync.
-	fastTrieProgressKey = []byte("TrieSync")
-
 	validSectionKey = []byte("count")
 
 	sectionHeadKeyPrefix = []byte("shead")
@@ -102,24 +99,8 @@ var (
 	pruningMarkKeyLen        = len(pruningMarkPrefix) + 8 + common.ExtHashLength // prefix + num (uint64) + node hash
 	lastPrunedBlockNumberKey = []byte("lastPrunedBlockNumber")
 
-	// Chain index prefixes (use `i` + single byte to avoid mixing data types).
-	BloomBitsIndexPrefix = []byte("iB") // BloomBitsIndexPrefix is the data table of a chain indexer to track its progress
-
 	preimageCounter    = metrics.NewRegisteredCounter("db/preimage/total", nil)
 	preimageHitCounter = metrics.NewRegisteredCounter("db/preimage/hits", nil)
-
-	childChainTxHashPrefix          = []byte("ccTxHash")
-	lastServiceChainTxReceiptKey    = []byte("LastServiceChainTxReceipt")
-	lastIndexedBlockKey             = []byte("LastIndexedBlockKey")
-	receiptFromParentChainKeyPrefix = []byte("receiptFromParentChain")
-
-	parentOperatorFeePayerPrefix = []byte("parentOperatorFeePayer")
-	childOperatorFeePayerPrefix  = []byte("childOperatorFeePayer")
-
-	valueTransferTxHashPrefix = []byte("vt-tx-hash-key-") // Prefix + hash -> hash
-
-	// bloomBitsPrefix + bit (uint16 big endian) + section (uint64 big endian) + hash -> bloom bits
-	bloomBitsPrefix = []byte("B")
 
 	senderTxHashToTxHashPrefix = []byte("SenderTxHash")
 
@@ -130,14 +111,10 @@ var (
 	databaseDirPrefix  = []byte("databaseDirectory")
 	migrationStatusKey = []byte("migrationStatus")
 
-	migrationOldDBPathKey = []byte("migrationOldDBPath")
-
 	stakingInfoPrefix = []byte("stakingInfo")
 
 	supplyCheckpointPrefix        = []byte("supplyCheckpoint")
 	lastSupplyCheckpointNumberKey = []byte("lastSupplyCheckpointNumber")
-
-	chaindatafetcherCheckpointKey = []byte("chaindatafetcherCheckpoint")
 )
 
 // TxLookupEntry is a positional metadata to help looking up the data content of
@@ -234,35 +211,9 @@ func snapshotKey(hash common.Hash) []byte {
 	return append(snapshotKeyPrefix, hash[:]...)
 }
 
-func childChainTxHashKey(ccBlockHash common.Hash) []byte {
-	return append(childChainTxHashPrefix, ccBlockHash.Bytes()...)
-}
-
-func receiptFromParentChainKey(blockHash common.Hash) []byte {
-	return append(receiptFromParentChainKeyPrefix, blockHash.Bytes()...)
-}
-
-func valueTransferTxHashKey(rTxHash common.Hash) []byte {
-	return append(valueTransferTxHashPrefix, rTxHash.Bytes()...)
-}
-
-// bloomBitsKey = bloomBitsPrefix + bit (uint16 big endian) + section (uint64 big endian) + hash
-func BloomBitsKey(bit uint, section uint64, hash common.Hash) []byte {
-	key := append(append(bloomBitsPrefix, make([]byte, 10)...), hash.Bytes()...)
-
-	binary.BigEndian.PutUint16(key[1:], uint16(bit))
-	binary.BigEndian.PutUint64(key[3:], section)
-
-	return key
-}
-
 func makeKey(prefix []byte, num uint64) []byte {
 	byteKey := common.Int64ToByteLittleEndian(num)
 	return append(prefix, byteKey...)
-}
-
-func databaseDirKey(dbEntryType uint64) []byte {
-	return append(databaseDirPrefix, common.Int64ToByteBigEndian(dbEntryType)...)
 }
 
 // TrieNodeKey = if Legacy, hash32. Otherwise, exthash

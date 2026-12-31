@@ -67,7 +67,7 @@ func (cn *CN) startBloomHandlers() {
 					task.Bitsets = make([][]byte, len(task.Sections))
 					for i, section := range task.Sections {
 						head := cn.chainDB.ReadCanonicalHash((section+1)*params.BloomBitsBlocks - 1)
-						if compVector, err := cn.chainDB.ReadBloomBits(database.BloomBitsKey(task.Bit, section, head)); err == nil {
+						if compVector, err := cn.chainDB.Table(database.BloomBits).Get(bloomBitsKey(task.Bit, section, head)); err == nil {
 							if blob, err := bitutil.DecompressBytes(compVector, int(params.BloomBitsBlocks)/8); err == nil {
 								task.Bitsets[i] = blob
 							} else {
@@ -99,8 +99,8 @@ const (
 type BloomIndexer struct {
 	size uint64 // section size to generate bloombits for
 
-	db  database.DBManager   // database instance to write index data and metadata into
-	gen *bloombits.Generator // generator to rotate the bloom bits crating the bloom index
+	table *database.Table      // table to write the bloom bits into
+	gen   *bloombits.Generator // generator to rotate the bloom bits crating the bloom index
 
 	section uint64      // Section is the section number being processed currently
 	head    common.Hash // Head is the hash of the last header processed
@@ -110,8 +110,8 @@ type BloomIndexer struct {
 // canonical chain for fast logs filtering.
 func NewBloomIndexer(db database.DBManager, size uint64) *blockchain.ChainIndexer {
 	backend := &BloomIndexer{
-		db:   db,
-		size: size,
+		table: db.Table(database.BloomBits),
+		size:  size,
 	}
 
 	return blockchain.NewChainIndexer(db, db, backend, size, bloomConfirms, bloomThrottling, "bloombits")
@@ -135,7 +135,7 @@ func (b *BloomIndexer) Process(header *types.Header) {
 // Commit implements blockchain.ChainIndexerBackend, finalizing the bloom section and
 // writing it out into the database.
 func (b *BloomIndexer) Commit() error {
-	batch := b.db.NewBatch(database.MiscDB)
+	batch := b.table.NewBatch()
 	defer batch.Release()
 
 	for i := range types.BloomBitLength {
@@ -143,7 +143,7 @@ func (b *BloomIndexer) Commit() error {
 		if err != nil {
 			return err
 		}
-		err = batch.Put(database.BloomBitsKey(uint(i), b.section, b.head), bitutil.CompressBytes(bits))
+		err = batch.Put(bloomBitsKey(uint(i), b.section, b.head), bitutil.CompressBytes(bits))
 		if err != nil {
 			logger.Crit("Failed to store bloom bits", "err", err)
 		}
