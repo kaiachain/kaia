@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"github.com/kaiachain/kaia/common/hexutil"
 	"github.com/kaiachain/kaia/consensus"
 	"github.com/kaiachain/kaia/consensus/bft"
+	"github.com/kaiachain/kaia/consensus/engine"
 	"github.com/kaiachain/kaia/consensus/istanbul"
 	"github.com/kaiachain/kaia/crypto"
 	"github.com/kaiachain/kaia/crypto/kzg4844"
@@ -154,6 +156,7 @@ func TestHandleConsensusMsgWhileEngineStopped(t *testing.T) {
 		wantErr error
 	}{
 		{"stopped engine keeps the peer", istanbul.ErrStoppedEngine, nil},
+		{"wrapped stopped engine keeps the peer", fmt.Errorf("engine: %w", istanbul.ErrStoppedEngine), nil},
 		{"other errors drop the peer", expectedErr, expectedErr},
 	}
 	for _, tc := range tcs {
@@ -187,6 +190,24 @@ func TestHandleConsensusMsgWhileEngineStopped(t *testing.T) {
 			assert.Equal(t, 2, handler.calls)
 		})
 	}
+}
+
+// A consensus message that reaches a stopped KaiaBFT engine must keep the peer.
+func TestHandleConsensusMsgWhileKaiaBFTEngineStopped(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	eng := engine.NewEngine(&engine.Opts{
+		EngineType:     engine.KaiaBFT,
+		IstanbulConfig: istanbul.DefaultConfig,
+		PrivateKey:     key,
+		NodeType:       common.CONSENSUSNODE,
+	})
+	require.ErrorIs(t, eng.Stop(), istanbul.ErrStoppedEngine)
+
+	pm := &ProtocolManager{handler: eng.(consensus.Handler)}
+	handled, err := pm.handleConsensusMsg(addrs[0], generateMsg(t, consensus.ConsensusMsgCode, &bft.ConsensusMsg{}))
+	assert.True(t, handled)
+	assert.NoError(t, err)
 }
 
 func prepareDownloader(t *testing.T) (*gomock.Controller, *mocks2.MockProtocolManagerDownloader, *MockPeer, *ProtocolManager) {

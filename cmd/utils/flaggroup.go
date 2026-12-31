@@ -228,6 +228,7 @@ var FlagGroups = []FlagGroup{
 	{
 		Name: "CONSENSUS",
 		Flags: []cli.Flag{
+			ConsensusEngineFlag,
 			ServiceChainSignerFlag,
 			RewardbaseFlag,
 		},

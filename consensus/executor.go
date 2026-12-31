@@ -17,6 +17,7 @@
 package consensus
 
 import (
+	"context"
 	"time"
 
 	"github.com/kaiachain/kaia/blockchain/state"
@@ -37,8 +38,9 @@ type ExecutionResult struct {
 	UsedGas uint64
 	// Txs contains the executed transactions
 	Txs []*types.Transaction
-	// InternalTxTraces contains the internal transaction traces produced during
-	// execution. Only populated when vm.Config.EnableInternalTxTracing is set.
+	// InternalTxTraces contains one trace for each transaction in a result of
+	// ProcessBlock, and is nil in a result of Execute. The traces are nil unless
+	// vm.Config.EnableInternalTxTracing is set.
 	InternalTxTraces []*vm.InternalTxTrace
 	// Block is the finalized block (set after FinalizeState is called)
 	Block *types.Block
@@ -76,8 +78,11 @@ type Executor interface {
 	// ProcessBlock executes the given transaction list in the provided
 	// order without re-sorting. This is the path validators use during
 	// speculative execution of a received pre-prepare: they must replay the
-	// exact order encoded in the proposer's block body.
-	ProcessBlock(txs []*types.Transaction) (*ExecutionResult, error)
+	// exact order encoded in the proposer's block body. ctx aborts execution
+	// between transactions when the speculative result is no longer needed.
+	// The returned state is already finalized: do not call FinalizeState on
+	// the result.
+	ProcessBlock(ctx context.Context, txs []*types.Transaction) (*ExecutionResult, error)
 
 	// FinalizeState runs post-transaction state modifications and assembles final block.
 	FinalizeState(result *ExecutionResult) (*types.Block, error)

@@ -170,10 +170,9 @@ type worker struct {
 	executionModules  []kaiax.ExecutionModule
 	txBundlingModules []builder.TxBundlingModule
 
-	// Channels for consensus-worker communication
-	// finalizeCh receives finalized block results for DB write and broadcast
+	// finalizeCh receives finalized block results for DB write and broadcast.
 	finalizeCh <-chan *consensus.ExecutionResult
-	// newSequenceSub receives signals when a new block sequence starts (not round change)
+	// newSequenceSub receives the requests of the engine to build a block.
 	newSequenceSub *event.TypeMuxSubscription
 	// Pending work context for async execution
 	pendingWork      *Task
@@ -325,7 +324,11 @@ func (self *worker) update() {
 			self.handleFinalizedBlock(result)
 
 		// Handle new sequence event from consensus - start mining next block
-		case <-self.newSequenceSub.Chan():
+		case ev := <-self.newSequenceSub.Chan():
+			// Only the proposer builds a block.
+			if req, ok := ev.Data.(consensus.NewSequenceEvent); ok && !req.IsProposer {
+				continue
+			}
 			self.commitNewWork()
 
 			// TODO-Klaytn-Issue264 If we are using istanbul BFT, then we always have a canonical chain.
@@ -414,7 +417,8 @@ func (self *worker) commitNewWork() {
 		}
 	}
 
-	// Wait for ideal block time to ensure consistent block intervals
+	// Wait for the ideal block time to keep block intervals consistent and the
+	// header timestamp valid.
 	if !self.waitForIdealBlockTime(parent) {
 		return
 	}
@@ -498,11 +502,15 @@ func (self *worker) commitNewWork() {
 		return
 	}
 
-	// Store pending work context and submit to consensus
+	// Submit to consensus and store the pending work context. The same channel means
+	// that the engine goes on with its previous build, so the context of that one stays.
+	finalizeCh := self.engine.SubmitTransactions(txs, self.current.state, self.current.header, self.mux)
+	if finalizeCh != nil && finalizeCh == self.finalizeCh {
+		return
+	}
+	self.finalizeCh = finalizeCh
 	self.pendingWork = self.current
 	self.pendingWorkStart = tstart
-
-	self.finalizeCh = self.engine.SubmitTransactions(txs, self.current.state, self.current.header, self.mux)
 
 	// Results will be handled in update() loop:
 	// - finalizeCh -> handleFinalizedBlock() for DB write and broadcast
@@ -518,6 +526,8 @@ func (self *worker) handleFinalizedBlock(result *consensus.ExecutionResult) {
 
 	if result == nil || result.Block == nil {
 		// Not the proposer - block will be received via ChainHeadEvent
+		self.pendingWork = nil
+		self.finalizeCh = nil
 		logger.Debug("Not proposer, waiting for block via ChainHeadEvent")
 		return
 	}

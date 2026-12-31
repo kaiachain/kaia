@@ -24,6 +24,17 @@ import (
 	"github.com/kaiachain/kaia/blockchain/types"
 	"github.com/kaiachain/kaia/blockchain/vm"
 	"github.com/kaiachain/kaia/common"
+	kaiametrics "github.com/kaiachain/kaia/metrics"
+	"github.com/rcrowley/go-metrics"
+)
+
+// Metrics of the imports that found an entry for their block in the cache.
+var (
+	specHitCounter     = metrics.NewRegisteredCounter("chain/speculative/hits", nil)
+	specTimeoutCounter = metrics.NewRegisteredCounter("chain/speculative/timeouts", nil) // the execution took too long
+	specFailureCounter = metrics.NewRegisteredCounter("chain/speculative/failures", nil) // it failed or was cancelled
+	specRefusalCounter = metrics.NewRegisteredCounter("chain/speculative/refusals", nil) // the import refused its result
+	specWaitTimer      = kaiametrics.NewRegisteredHybridTimer("chain/speculative/wait", nil)
 )
 
 // SpeculativeResult holds the outputs of StateProcessor.Process, cached so
@@ -33,6 +44,10 @@ import (
 // InsertChain calls on the normal path. This guarantees identical results
 // including FinalizeState effects (block rewards, state root). Do NOT
 // mirror Process() manually; call it directly.
+//
+// The producer MUST open the parent state with PrunableStateAt. With StateAt
+// the result passes the import, but live pruning never learns which trie nodes
+// the block made obsolete, and they stay in the database.
 //
 // The import checks State, UsedGas, Bloom and ReceiptHash against the header.
 // It does not derive Bloom and ReceiptHash again, so nothing checks Receipts
@@ -106,8 +121,8 @@ func NewSpeculativeResultCache() *SpeculativeResultCache {
 // execution finishes.
 //
 // If an existing entry is present (e.g., from a previous round), it is
-// replaced. In-flight waiters on the old entry will time out gracefully
-// via the timeout parameter of TryGet.
+// replaced. A waiter on the old entry still gets its result if the producer
+// completes it within the timeout of TryGet.
 func (c *SpeculativeResultCache) Reserve(hash common.Hash) *speculativeEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -144,6 +159,8 @@ func (c *SpeculativeResultCache) TryGet(hash common.Hash, timeout time.Duration)
 		return nil
 	}
 
+	defer func(start time.Time) { specWaitTimer.Update(time.Since(start)) }(time.Now())
+
 	// Wait for the entry to complete or timeout.
 	if timeout <= 0 {
 		// Non-blocking: only succeed if already done.
@@ -156,11 +173,13 @@ func (c *SpeculativeResultCache) TryGet(hash common.Hash, timeout time.Duration)
 		select {
 		case <-e.done:
 		case <-time.After(timeout):
+			specTimeoutCounter.Inc(1)
 			return nil
 		}
 	}
 
 	if e.err != nil {
+		specFailureCounter.Inc(1)
 		return nil
 	}
 
@@ -172,6 +191,23 @@ func (c *SpeculativeResultCache) TryGet(hash common.Hash, timeout time.Duration)
 	c.mu.Unlock()
 
 	return e.result
+}
+
+// HasResult reports whether the cache holds the result of a finished execution of
+// the block, which a new Reserve would discard.
+func (c *SpeculativeResultCache) HasResult(hash common.Hash) bool {
+	c.mu.Lock()
+	e := c.entry
+	c.mu.Unlock()
+	if e == nil || e.blockHash != hash {
+		return false
+	}
+	select {
+	case <-e.done:
+		return e.err == nil
+	default:
+		return false
+	}
 }
 
 // Clear removes the current entry. Safe to call when no entry exists.
@@ -187,6 +223,7 @@ func (c *SpeculativeResultCache) markHit() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.hits++
+	specHitCounter.Inc(1)
 }
 
 // Hits returns the number of cached results that InsertChain validated and

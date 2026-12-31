@@ -166,7 +166,7 @@ func (self *Miner) Start() {
 		logger.Info("Starting mining operation")
 	}
 	self.worker.start()
-	// commitNewWork() is triggered by NewSequenceEvent from startNewRound()
+	// New work is triggered by NewSequenceEvent from startNewRound().
 }
 
 func (self *Miner) Stop() {

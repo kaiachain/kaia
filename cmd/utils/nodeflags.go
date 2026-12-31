@@ -327,6 +327,7 @@ var KCNFlags = []cli.Flag{
 	altsrc.NewInt64Flag(BlockGenerationIntervalFlag),
 	altsrc.NewDurationFlag(BlockGenerationTimeLimitFlag),
 	altsrc.NewBoolFlag(gasless.DisableFlag),
+	altsrc.NewStringFlag(ConsensusEngineFlag),
 }
 
 var KENFlags = []cli.Flag{

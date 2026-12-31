@@ -169,7 +169,7 @@ This module maintains one background goroutine that drains the broadcast channel
 
 #### HandleIstanbulPreprepare
 
-Called when the Istanbul core receives a PREPREPARE for block N. Blocks before the permissionless fork are ignored. If this node is the proposer for `(N, view.Round)`, it records the preprepare timestamp and block hash in the collector, drops collector views from earlier epochs, and broadcasts a `VRankPreprepare` to all candidates of block N. Other nodes keep no VRank state for the view in this handler.
+Called when the consensus engine accepts a PREPREPARE for block N. Blocks before the permissionless fork are ignored. If this node is the proposer for `(N, view.Round)`, it records the preprepare timestamp and block hash in the collector, drops collector views from earlier epochs, and broadcasts a `VRankPreprepare` to all candidates of block N. Other nodes keep no VRank state for the view in this handler.
 
 #### HandleVRankPreprepare
 

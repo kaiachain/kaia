@@ -17,6 +17,8 @@
 package tests
 
 import (
+	"context"
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
@@ -26,6 +28,10 @@ import (
 	"github.com/kaiachain/kaia/blockchain/vm"
 	"github.com/kaiachain/kaia/common"
 	"github.com/kaiachain/kaia/common/profile"
+	"github.com/kaiachain/kaia/consensus"
+	"github.com/kaiachain/kaia/consensus/engine"
+	"github.com/kaiachain/kaia/consensus/istanbul"
+	"github.com/kaiachain/kaia/crypto"
 	"github.com/kaiachain/kaia/log"
 	"github.com/kaiachain/kaia/params"
 	"github.com/kaiachain/kaia/work"
@@ -62,7 +68,7 @@ func TestDefaultExecutor_Clone(t *testing.T) {
 	require.NoError(t, executor.ResetWithState(parentState, header))
 
 	// Clone should fail ProcessBlock because it was never initialized.
-	_, err = clone.ProcessBlock(nil)
+	_, err = clone.ProcessBlock(context.Background(), nil)
 	assert.ErrorIs(t, err, work.ErrExecutorNotInitialized)
 
 	// Initialize clone separately — should succeed independently.
@@ -70,14 +76,14 @@ func TestDefaultExecutor_Clone(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, clone.ResetWithState(cloneState, header))
 
-	result, err := clone.ProcessBlock(nil)
+	result, err := clone.ProcessBlock(context.Background(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(0), result.UsedGas)
 }
 
 // TestProcessBlock_MatchesInsertChain is the single canonical test for
 // speculative execution correctness. It asserts that the speculative pipeline
-// (ProcessBlock + FinalizeState) produces identical state root, receipt
+// (ProcessBlock, which finalizes) produces identical state root, receipt
 // root, bloom, and gas-used as the proposer's MineABlock AND that InsertChain
 // accepts the same block (confirming StateProcessor.Process also agrees).
 func TestProcessBlock_MatchesInsertChain(t *testing.T) {
@@ -130,7 +136,7 @@ func TestProcessBlock_MatchesInsertChain(t *testing.T) {
 	executor := work.NewDefaultExecutor(bcdata.bc.Config(), bcdata.bc, common.Address{}, vm.Config{})
 	require.NoError(t, executor.ResetWithState(parentState, block.Header()))
 
-	specResult, err := executor.ProcessBlock(block.Transactions())
+	specResult, err := executor.ProcessBlock(context.Background(), block.Transactions())
 	require.NoError(t, err)
 
 	// --- 4. Compare speculative results with block header ---
@@ -170,6 +176,65 @@ func TestProcessBlock_MatchesInsertChain(t *testing.T) {
 	assert.Equal(t, 0, n, "InsertChain should process the block at index 0")
 }
 
+// cancelAfter is a context that is cancelled after n checks of Err.
+type cancelAfter struct {
+	context.Context
+	n int
+}
+
+func (c *cancelAfter) Err() error {
+	if c.n == 0 {
+		return context.Canceled
+	}
+	c.n--
+	return nil
+}
+
+// TestProcessBlock_ContextCancellation verifies that a cancelled context aborts
+// speculative execution between transactions rather than running the whole block.
+func TestProcessBlock_ContextCancellation(t *testing.T) {
+	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
+
+	bcdata, err := NewBCDataWithConfigs(6, 4, Forks["Magma"], nil)
+	require.NoError(t, err)
+	defer bcdata.Shutdown()
+
+	signer := types.LatestSignerForChainID(bcdata.bc.Config().ChainID)
+	gasPrice := new(big.Int).Add(bcdata.bc.CurrentBlock().Header().BaseFee, big.NewInt(1))
+
+	var txs types.Transactions
+	sender := bcdata.privKeys[0]
+	senderAddr := *bcdata.addrs[0]
+	stateDb, err := bcdata.bc.State()
+	require.NoError(t, err)
+	nonce := stateDb.GetNonce(senderAddr)
+	for i := range 5 {
+		tx := types.NewTransaction(nonce, *bcdata.addrs[1+i%4], new(big.Int).SetUint64(1000), params.TxGas, gasPrice, nil)
+		signedTx, err := types.SignTx(tx, signer, sender)
+		require.NoError(t, err)
+		txs = append(txs, signedTx)
+		nonce++
+	}
+
+	prof := profile.NewProfiler()
+	_, block, _, err := bcdata.MineABlock(txs, signer, prof, nil)
+	require.NoError(t, err)
+	require.Greater(t, len(block.Transactions()), 2, "block must contain txs for the test to be meaningful")
+
+	parent := bcdata.bc.CurrentBlock()
+	parentState, err := bcdata.bc.PrunableStateAt(parent.Root(), parent.NumberU64())
+	require.NoError(t, err)
+
+	executor := work.NewDefaultExecutor(bcdata.bc.Config(), bcdata.bc, common.Address{}, vm.Config{})
+	require.NoError(t, executor.ResetWithState(parentState, block.Header()))
+
+	before := parentState.GetNonce(senderAddr)
+	specResult, err := executor.ProcessBlock(&cancelAfter{context.Background(), 2}, block.Transactions())
+	require.ErrorIs(t, err, context.Canceled, "cancelled context must abort ProcessBlock")
+	require.Nil(t, specResult, "no result expected on cancellation")
+	require.Equal(t, before+2, parentState.GetNonce(senderAddr), "only the transactions before the cancellation are applied")
+}
+
 // TestInsertChain_SpeculativeCacheHit verifies that InsertChain uses a
 // correctly populated speculative cache, skipping Process().
 func TestInsertChain_SpeculativeCacheHit(t *testing.T) {
@@ -203,7 +268,7 @@ func TestInsertChain_SpeculativeCacheHit(t *testing.T) {
 	require.NoError(t, err)
 
 	// --- 2. Speculatively execute (validator path) ---
-	// Uses the same ProcessBlock workflow that KBFT-2 will use.
+	// Uses the same ProcessBlock workflow as the kaiabft engine.
 	// ProcessBlock delegates to Process() internally.
 	parent := bcdata.bc.CurrentBlock()
 	parentState, err := bcdata.bc.PrunableStateAt(parent.Root(), parent.NumberU64())
@@ -212,7 +277,7 @@ func TestInsertChain_SpeculativeCacheHit(t *testing.T) {
 	executor := work.NewDefaultExecutor(bcdata.bc.Config(), bcdata.bc, common.Address{}, vm.Config{})
 	require.NoError(t, executor.ResetWithState(parentState, block.Header()))
 
-	specResult, err := executor.ProcessBlock(block.Transactions())
+	specResult, err := executor.ProcessBlock(context.Background(), block.Transactions())
 	require.NoError(t, err)
 
 	// --- 3. Populate the speculative cache ---
@@ -344,7 +409,7 @@ func TestInsertChain_SpeculativeCacheWait(t *testing.T) {
 	executor := work.NewDefaultExecutor(bcdata.bc.Config(), bcdata.bc, common.Address{}, vm.Config{})
 	require.NoError(t, executor.ResetWithState(parentState, block.Header()))
 
-	specResult, err := executor.ProcessBlock(block.Transactions())
+	specResult, err := executor.ProcessBlock(context.Background(), block.Transactions())
 	require.NoError(t, err)
 
 	hitsBefore := bcdata.bc.SpeculativeCache().Hits()
@@ -413,4 +478,41 @@ func TestInsertChain_SpeculativeCacheTimeout(t *testing.T) {
 	assert.Equal(t, 0, n)
 	assert.Equal(t, hitsBefore, bcdata.bc.SpeculativeCache().Hits(),
 		"InsertChain should have timed out and fallen back to sync execution")
+}
+
+// TestKaiaBFT_EngineFactory verifies that the consensus engine factory
+// creates the correct engine type based on EngineType.
+func TestKaiaBFT_EngineFactory(t *testing.T) {
+	log.EnableLogForTest(log.LvlCrit, log.LvlTrace)
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+
+	istanbulConfig := &istanbul.Config{
+		Timeout:        10000,
+		ProposerPolicy: istanbul.RoundRobin,
+		Epoch:          30000,
+		SubGroupSize:   21,
+	}
+
+	e1 := engine.NewEngine(&engine.Opts{
+		IstanbulConfig: istanbulConfig,
+		PrivateKey:     key,
+		NodeType:       common.CONSENSUSNODE,
+	})
+	require.NotNil(t, e1)
+	assert.Contains(t, fmt.Sprintf("%T", e1), "backend.backend")
+	_, isHandler := e1.(consensus.Handler)
+	assert.True(t, isHandler, "istanbul engine should implement Handler")
+
+	e2 := engine.NewEngine(&engine.Opts{
+		EngineType:     engine.KaiaBFT,
+		IstanbulConfig: istanbulConfig,
+		PrivateKey:     key,
+		NodeType:       common.CONSENSUSNODE,
+	})
+	require.NotNil(t, e2)
+	assert.Contains(t, fmt.Sprintf("%T", e2), "kaiabft.backend")
+	_, isHandler2 := e2.(consensus.Handler)
+	assert.True(t, isHandler2, "kaiabft engine should implement Handler")
 }

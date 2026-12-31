@@ -23,6 +23,7 @@
 package blockchain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -204,7 +205,8 @@ type BlockChain struct {
 	prefetcher Prefetcher // Block state prefetcher interface
 	validator  Validator  // block and state validator interface
 	vmConfig   vm.Config
-	specCache  *SpeculativeResultCache // single-entry cache for speculative execution results
+	specCache  *SpeculativeResultCache              // single-entry cache for speculative execution results
+	txLookup   func(common.Hash) *types.Transaction // finds a transaction in the pool, nil without a pool
 
 	parallelDBWrite bool // TODO-Kaia-Storage parallelDBWrite will be replaced by number of goroutines when worker pool pattern is introduced.
 
@@ -737,6 +739,13 @@ func (bc *BlockChain) VMConfig() vm.Config {
 func (bc *BlockChain) SpeculativeCache() *SpeculativeResultCache {
 	return bc.specCache
 }
+
+// SetTxLookup sets the function that finds a transaction in the pool. Call it before
+// the consensus engine starts.
+func (bc *BlockChain) SetTxLookup(fn func(common.Hash) *types.Transaction) { bc.txLookup = fn }
+
+// TxLookup returns the function that finds a transaction in the pool, or nil.
+func (bc *BlockChain) TxLookup() func(common.Hash) *types.Transaction { return bc.txLookup }
 
 // SetValidator overrides the blockchain/headerchain validator pair.
 // Intended for tests that need custom header/execution compatibility behavior.
@@ -2106,7 +2115,12 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 		// --- Speculative cache fast path ---
 		// If the consensus engine speculatively executed this block during
 		// pre-prepare handling, use the cached result to skip Process().
-		// ValidateState always runs regardless of path.
+		// ValidateStateWithCache checks the result against the header first. If
+		// it refuses the result, the block is executed below.
+		//
+		// An execution that is still running started before this import, so waiting for
+		// it is faster than executing the block again. The bound only keeps an execution
+		// that never ends from blocking the chain.
 		var (
 			stateDB          *state.StateDB
 			receipts         types.Receipts
@@ -2118,7 +2132,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 			validateStart    time.Time
 		)
 
-		if cached := bc.specCache.TryGet(block.Hash(), params.BlockGenerationTimeLimit*2); cached != nil {
+		if cached := bc.specCache.TryGet(block.Hash(), params.BlockGenerationTimeLimit*20); cached != nil {
 			validateStart = time.Now()
 			if err = bc.validator.ValidateStateWithCache(block, cached); err == nil {
 				stateDB = cached.State
@@ -2130,6 +2144,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 				cacheHit = true
 				bc.specCache.markHit()
 			} else {
+				specRefusalCounter.Inc(1)
 				logger.Warn("Speculative cache hit but validation failed, falling back to sync execution",
 					"number", block.NumberU64(), "hash", block.Hash(), "err", err)
 			}
@@ -2142,7 +2157,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks) (int, []interface{}, []*ty
 			}
 
 			// Process block using the parent state as reference point.
-			receipts, logs, usedGas, internalTxTraces, procStats, err = bc.processor.Process(block, stateDB, bc.vmConfig)
+			receipts, logs, usedGas, internalTxTraces, procStats, err = bc.processor.Process(context.Background(), block, stateDB, bc.vmConfig)
 			if err != nil {
 				bc.reportExecutionFailure(block, receipts, stateDB, err)
 				atomic.StoreUint32(&followupInterrupt, 1)
@@ -2695,7 +2710,7 @@ func (bc *BlockChain) ValidateProposalExecution(block *types.Block) error {
 	if err != nil {
 		return err
 	}
-	receipts, _, usedGas, _, _, err := bc.processor.Process(block, stateDB, bc.vmConfig)
+	receipts, _, usedGas, _, _, err := bc.processor.Process(context.Background(), block, stateDB, bc.vmConfig)
 	if err == nil {
 		err = bc.validator.ValidateState(block, parent, stateDB, receipts, usedGas)
 	}

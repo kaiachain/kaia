@@ -27,6 +27,7 @@ import (
 	"runtime"
 
 	"github.com/kaiachain/kaia/blockchain/types"
+	"github.com/kaiachain/kaia/common"
 )
 
 // senderCacher is a concurrent transaction sender recoverer and cacher.
@@ -131,4 +132,16 @@ func (cacher *txSenderCacher) recoverFromBlocks(signer types.Signer, blocks []*t
 		txs = append(txs, block.Transactions()...)
 	}
 	cacher.recover(signer, txs)
+}
+
+// WarmSenders copies the recovered senders of the pooled transactions, if lookup is
+// set, and recovers the others in the background.
+func WarmSenders(signer types.Signer, block *types.Block, lookup func(common.Hash) *types.Transaction) {
+	txs := block.Transactions()
+	if lookup != nil {
+		for _, tx := range txs {
+			tx.CopySenderFrom(lookup(tx.Hash()))
+		}
+	}
+	senderCacher.recover(signer, txs)
 }
