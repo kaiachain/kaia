@@ -35,7 +35,7 @@ jobs:
     # region Setup runner and container
     runs-on: ${{ inputs.runs_on }}
     container:
-      image: kaiachain/build_base:go1.25.3-solc0.8.13-ubuntu-22.04
+      image: kaiachain/build_base:go1.27.5-solc0.8.13-ubuntu-22.04
     services:
       # If !with_services, declare empty image name, therefore no service will be launched.
       # See https://github.com/actions/runner/issues/822#issuecomment-1524826092
@@ -75,7 +75,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.3' # The same version as the base image.
+          go-version: '1.27.5' # The same version as the base image.
           cache: true
       - name: Setup Python
         if: ${{ inputs.install_python == true }}

@@ -1,6 +1,6 @@
 module github.com/kaiachain/kaia
 
-go 1.25.3
+go 1.27.5
 
 replace (
 	github.com/erigontech/erigon-lib => github.com/kaiachain/kaia-erigon/erigon-lib v0.0.0-20251014143208-04410a8d11b7
